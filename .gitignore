@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# ImageTrace local artifacts & personal study notes
+.DS_Store
+Thumbs.db
+data/*
+!data/.gitkeep
+models/*.joblib
+docs/
+reports/test_*
+reports/test_visuals/

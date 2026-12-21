@@ -1,0 +1,133 @@
+{
+  "summary": {
+    "accepted_count": 260,
+    "rejected_count": 0,
+    "unique_source_groups": 100,
+    "unpaired_source_groups_count": 0,
+    "label_counts": {
+      "0": 140,
+      "1": 120
+    },
+    "edit_type_counts": {
+      "copy_move": 60,
+      "none": 100,
+      "resaved_clean": 40,
+      "splice": 60
+    }
+  },
+  "source_info": null,
+  "by_label": {
+    "0": {
+      "count": 140,
+      "megapixels": {
+        "min": 0.48,
+        "median": 0.6156,
+        "max": 0.6994
+      },
+      "top_resolutions": {
+        "960x720": 35,
+        "800x600": 35,
+        "1024x683": 35,
+        "900x600": 35
+      },
+      "bytes_per_pixel": {
+        "min": 0.0509,
+        "median": 0.1629,
+        "max": 0.536
+      },
+      "jpeg_luma_q_mean": {
+        "min": 6.891,
+        "median": 19.0235,
+        "max": 34.547
+      },
+      "top_dqt_signatures": {
+        "c1ac05b4": 20,
+        "9229c4c4": 20,
+        "165dc5f0": 20,
+        "e88910c1": 20,
+        "a3c4b3f9": 20
+      }
+    },
+    "1": {
+      "count": 120,
+      "megapixels": {
+        "min": 0.48,
+        "median": 0.6156,
+        "max": 0.6994
+      },
+      "top_resolutions": {
+        "960x720": 30,
+        "800x600": 30,
+        "1024x683": 30,
+        "900x600": 30
+      },
+      "bytes_per_pixel": {
+        "min": 0.0639,
+        "median": 0.1709,
+        "max": 0.5205
+      },
+      "jpeg_luma_q_mean": {
+        "min": 6.891,
+        "median": 16.109,
+        "max": 25.312
+      },
+      "top_dqt_signatures": {
+        "c1ac05b4": 24,
+        "9229c4c4": 24,
+        "165dc5f0": 24,
+        "e88910c1": 24,
+        "a3c4b3f9": 24
+      }
+    }
+  },
+  "shortcut_warnings": [],
+  "split_summary": {
+    "n_splits_requested": 5,
+    "n_splits_used": 5,
+    "selected_fold": 0,
+    "random_state": 42,
+    "group_overlap_count": 0,
+    "hash_overlap_count": 0,
+    "counts_by_split": {
+      "train": {
+        "total": 176,
+        "label_counts": {
+          "0": 80,
+          "1": 96
+        },
+        "edit_type_counts": {
+          "copy_move": 49,
+          "none": 80,
+          "splice": 47
+        },
+        "unique_source_groups": 80
+      },
+      "test": {
+        "total": 44,
+        "label_counts": {
+          "0": 20,
+          "1": 24
+        },
+        "edit_type_counts": {
+          "copy_move": 11,
+          "none": 20,
+          "splice": 13
+        },
+        "unique_source_groups": 20
+      },
+      "stress_test": {
+        "total": 40,
+        "label_counts": {
+          "0": 40
+        },
+        "edit_type_counts": {
+          "resaved_clean": 40
+        },
+        "unique_source_groups": 40
+      }
+    },
+    "split_warnings": []
+  },
+  "rejected_summary": {},
+  "rejected_files": []
+}
