@@ -1,12 +1,21 @@
-"""ImageTrace ortak karar kuralı."""
+"""JPEG Plus ana kararı, eşik çevresinde ML desteği."""
+import math
+
+MARGIN = 0.02
+
 
 def joint_decision(ml_label: int | None, decision: dict) -> tuple[str, str]:
-    """Karar düzeyinde birleştirme. Eksik analiz temiz kabul edilmez."""
     plus = decision.get("alert")
-    if decision.get("fallback") or ml_label not in (0, 1) or plus is None:
-        return "İnceleme gerekli", "Analizin bir bölümü tamamlanamadı. Fotoğrafı yeniden deneyin."
-    if bool(ml_label) != bool(plus):
-        return "İnceleme gerekli", "Bulgular birbiriyle örtüşmüyor. Karar vermeden önce orijinali ve inceleme bulgularını karşılaştırın."
+    if decision.get("fallback") or plus is None or ml_label not in (0, 1):
+        return "İnceleme gerekli", "Analizin bir bölümü tamamlanamadı."
+    score, threshold = decision.get("support"), decision.get("threshold")
+    if score is not None or threshold is not None:
+        if not all(isinstance(v, (float, int)) and math.isfinite(v) for v in (score, threshold)):
+            return "İnceleme gerekli", "Bölge skoru veya karar eşiği eksik."
+        if threshold - MARGIN <= score <= threshold + MARGIN and bool(ml_label) != bool(plus):
+            if ml_label:
+                return "Şüpheli", "Bölge skoru eşik yakınında. Düzenleme modeli şüphe bildirdi. Kopyalama konumu doğrulanamadı."
+            return "Alarm yok", "Bölge skoru eşik yakınında kaldı ve düzenleme modeli bulguyu desteklemedi."
     if plus:
-        return "Şüpheli", "Düzenleme ve kopyalama bulguları birbiriyle uyumlu. İşaretlenen alanları orijinalle karşılaştırın."
-    return "Alarm yok", "Belirgin bir düzenleme veya kopyalama izi saptanmadı. Bu sonuç özgünlük garantisi vermez."
+        return "Şüpheli", "Kopyalama analizi eşleşme buldu. İşaretli alanları orijinalle karşılaştırın."
+    return "Alarm yok", "Kopyalama için yeterli destek bulunamadı. Bu sonuç özgünlük garantisi vermez."
