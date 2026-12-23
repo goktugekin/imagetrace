@@ -9,6 +9,7 @@ the manifest hash, schema version, feature order, or vision mode changes.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 import time
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+import cv2
 import numpy as np
 import pandas as pd
 
@@ -151,12 +153,30 @@ def _resolve_image_path(raw_path: str, manifest_path: Path) -> Path:
     return path
 
 
+def _init_feature_worker() -> None:
+    """Prevent OpenCV thread oversubscription across worker processes."""
+    try:
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
+
+
+def _extract_one_feature_row(args: tuple[dict[str, Any], str]) -> dict[str, Any]:
+    record, img_path_str = args
+    feats = extract_features(img_path_str)
+    row: dict[str, Any] = {col: record[col] for col in META_COLUMNS}
+    row["label"] = int(row["label"])
+    row.update(feats)
+    return row
+
+
 def ensure_feature_cache(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     *,
     force: bool = False,
     verbose: bool = True,
+    workers: int = 1,
 ) -> FeatureCacheBundle:
     """Load validated cached features or rebuild them from manifest.csv when stale."""
     manifest_df = _load_manifest(manifest_path)
@@ -199,16 +219,43 @@ def ensure_feature_cache(
         print(f"Özellik önbelleği yeniden üretiliyor (sebep: {rebuild_reason})...")
 
     rows: list[dict[str, Any]] = []
-    total = len(manifest_df)
-    for idx, record in enumerate(manifest_df.to_dict(orient="records"), start=1):
-        img_path = _resolve_image_path(str(record["path"]), manifest_path)
-        feats = extract_features(img_path)
-        row: dict[str, Any] = {col: record[col] for col in META_COLUMNS}
-        row["label"] = int(row["label"])
-        row.update(feats)
-        rows.append(row)
-        if verbose and (idx == 1 or idx % 10 == 0 or idx == total):
-            print(f"  [{idx}/{total}] {record['image_id']} -> {record['path']}")
+    records = manifest_df.to_dict(orient="records")
+    total = len(records)
+    progress_every = 250 if total >= 500 else 10
+    effective_workers = max(1, int(workers))
+    tasks = [
+        ({col: rec[col] for col in META_COLUMNS}, str(_resolve_image_path(str(rec["path"]), manifest_path)))
+        for rec in records
+    ]
+    t_start = time.perf_counter()
+
+    if effective_workers > 1 and total > 1:
+        if verbose:
+            print(f"  Paralel çıkarım başlatıldı: {total} görüntü, {effective_workers} worker")
+        with ProcessPoolExecutor(
+            max_workers=effective_workers,
+            initializer=_init_feature_worker,
+        ) as executor:
+            chunksize = 8 if total >= 500 else 1
+            for idx, row in enumerate(
+                executor.map(_extract_one_feature_row, tasks, chunksize=chunksize),
+                start=1,
+            ):
+                rows.append(row)
+                if verbose and (idx == 1 or idx % progress_every == 0 or idx == total):
+                    elapsed = time.perf_counter() - t_start
+                    rate = idx / max(elapsed, 1e-6)
+                    eta = (total - idx) / max(rate, 1e-6)
+                    print(
+                        f"  [{idx}/{total}] {row['image_id']} | "
+                        f"{elapsed:.1f}s geçti | ~{eta:.1f}s kaldı"
+                    )
+    else:
+        for idx, (rec, img_path_str) in enumerate(tasks, start=1):
+            row = _extract_one_feature_row((rec, img_path_str))
+            rows.append(row)
+            if verbose and (idx == 1 or idx % progress_every == 0 or idx == total):
+                print(f"  [{idx}/{total}] {rec['image_id']} -> {rec['path']}")
 
     full_df = pd.DataFrame(rows, columns=CACHE_COLUMNS)
     train_df = full_df[full_df["split"] == "train"].reset_index(drop=True)
@@ -272,10 +319,22 @@ def main() -> None:
         action="store_true",
         help="Önbellek geçerli olsa bile özellikleri baştan hesaplar.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Paralel özellik çıkarım worker sayısı (varsayılan: 1).",
+    )
     args = parser.parse_args()
 
     t0 = time.perf_counter()
-    bundle = ensure_feature_cache(args.manifest, args.cache_dir, force=args.force, verbose=True)
+    bundle = ensure_feature_cache(
+        args.manifest,
+        args.cache_dir,
+        force=args.force,
+        verbose=True,
+        workers=args.workers,
+    )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     status = f"YENİDEN ÜRETİLDİ ({bundle.rebuild_reason})" if bundle.rebuilt else "ÖNBELLEKTEN OKUNDU (HIT)"
     print(f"Durum: {status} | Süre: {elapsed_ms:.1f} ms")

@@ -1,4 +1,4 @@
-"""Özgün görüntü, ELA ve bölgesel gürültüyle birleştirilmiş RGB ısı haritası."""
+"""Özgün görüntü, ELA, V3 sinyalleri ve kümeli kopya bölgeleriyle birleştirilmiş RGB ısı haritası."""
 
 import argparse
 from pathlib import Path
@@ -10,11 +10,17 @@ from numpy.typing import NDArray
 
 if __package__:
     from . import ip_pipeline as ip
+    from . import keypoint_features
 else:
     import ip_pipeline as ip
+    import keypoint_features
 
 
-ELA_WEIGHT = 0.65
+ELA_WEIGHT = 0.42
+NOISE_WEIGHT = 0.22
+CHROMA_WEIGHT = 0.20
+BAG_WEIGHT = 0.16
+COPY_MOVE_WEIGHT = 0.38
 OVERLAY_WEIGHT = 0.40
 DISPLAY_GAIN = 12
 
@@ -40,14 +46,47 @@ def _noise_map(raw: ip.RawAnalysis) -> np.ndarray:
     return grid.repeat(ip.BLOCK_SIZE, axis=0).repeat(ip.BLOCK_SIZE, axis=1)[:height, :width]
 
 
+def _copy_move_map(
+    shape: tuple[int, int],
+    clustered_pairs: tuple[tuple[tuple[int, int], tuple[int, int]], ...],
+) -> np.ndarray:
+    """Kümelenmiş kopyala-yapıştır çiftlerinden yumuşak ısı katkısı üret."""
+    height, width = shape
+    canvas = np.zeros((height, width), dtype=np.float32)
+    if not clustered_pairs:
+        return canvas
+    radius = max(12, min(height, width) // 18)
+    for (sx, sy), (dx, dy) in clustered_pairs:
+        cv2.circle(canvas, (int(sx), int(sy)), radius, 1.0, thickness=-1, lineType=cv2.LINE_AA)
+        cv2.circle(canvas, (int(dx), int(dy)), radius, 1.0, thickness=-1, lineType=cv2.LINE_AA)
+    ksize = max(11, (radius * 2) | 1)
+    blurred = cv2.GaussianBlur(canvas, (ksize, ksize), sigmaX=max(3.0, radius * 0.6))
+    return _normalize(blurred)
+
+
 def generate_visuals(image_path: str) -> Visuals:
     """Diske yazmadan orijinal boyutta üç RGB uint8 görüntü döndür."""
     raw = ip.analyze_raw(image_path)
     image = raw.image_bgr
     diff = raw.ela_diff
+
     ela = _normalize(np.mean(diff, axis=2, dtype=np.float32))
     noise = _noise_map(raw)
-    combined = cv2.addWeighted(ela, ELA_WEIGHT, noise, 1 - ELA_WEIGHT, 0)
+    v3_maps = ip.analyze_v3_maps(image)
+    chroma = _normalize(v3_maps.chroma_ela_map)
+    bag = _normalize(v3_maps.bag_map)
+
+    combined = (
+        ELA_WEIGHT * ela
+        + NOISE_WEIGHT * noise
+        + CHROMA_WEIGHT * chroma
+        + BAG_WEIGHT * bag
+    ).astype(np.float32, copy=False)
+
+    kp_detail = keypoint_features.measure_detailed(image)
+    if kp_detail.clustered_pairs:
+        cm_map = _copy_move_map(image.shape[:2], kp_detail.clustered_pairs)
+        combined = (1.0 - COPY_MOVE_WEIGHT) * combined + COPY_MOVE_WEIGHT * cm_map
 
     # Sadece birleşik haritayı yumuşat. Düz görüntüye yapay renk ekleme.
     smooth = cv2.GaussianBlur(combined, (5, 5), sigmaX=1.0)

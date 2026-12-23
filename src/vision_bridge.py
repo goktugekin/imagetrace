@@ -1,4 +1,4 @@
-"""Bridge between Emir's pipeline/UI and Goktug's V2 vision modules.
+"""Bridge between Emir's pipeline/UI and Goktug's V3 vision modules.
 
 Auto-detects ``src.features`` and ``src.heatmap`` when available; otherwise falls
 back to a lightweight deterministic pixel-statistic stub so the ML pipeline and
@@ -15,7 +15,7 @@ from typing import Any, Callable, Sequence
 import cv2
 import numpy as np
 
-FEATURE_SCHEMA_VERSION = "2.0"
+FEATURE_SCHEMA_VERSION = "3.0"
 
 FEATURE_NAMES_V1: tuple[str, ...] = (
     "ela_mean",
@@ -33,7 +33,7 @@ FEATURE_NAMES_V1: tuple[str, ...] = (
     "largest_contour_ratio",
 )
 
-FEATURE_NAMES: tuple[str, ...] = FEATURE_NAMES_V1 + (
+FEATURE_NAMES_V2: tuple[str, ...] = FEATURE_NAMES_V1 + (
     "orb_keypoint_count",
     "orb_match_count",
     "orb_inlier_count",
@@ -42,6 +42,21 @@ FEATURE_NAMES: tuple[str, ...] = FEATURE_NAMES_V1 + (
     "sift_match_count",
     "sift_inlier_count",
     "sift_inlier_ratio",
+)
+
+FEATURE_NAMES: tuple[str, ...] = FEATURE_NAMES_V2 + (
+    "ela_mq_peak_contrast",
+    "ela_mq_std_spread",
+    "ela_mq_q75_q95_ratio",
+    "chroma_ela_max_block",
+    "chroma_ela_peak_ratio",
+    "chroma_noise_var_ratio",
+    "bag_peak_strength",
+    "bag_std",
+    "srm_noise_p95_p10_ratio",
+    "srm_noise_block_cv",
+    "kp_cluster_compactness",
+    "kp_clustered_inlier_count",
 )
 
 FEATURE_GROUPS: dict[str, str] = {
@@ -66,6 +81,18 @@ FEATURE_GROUPS: dict[str, str] = {
     "sift_match_count": "SIFT",
     "sift_inlier_count": "SIFT",
     "sift_inlier_ratio": "SIFT",
+    "ela_mq_peak_contrast": "Çoklu-ELA",
+    "ela_mq_std_spread": "Çoklu-ELA",
+    "ela_mq_q75_q95_ratio": "Çoklu-ELA",
+    "chroma_ela_max_block": "Kromatik",
+    "chroma_ela_peak_ratio": "Kromatik",
+    "chroma_noise_var_ratio": "Kromatik",
+    "bag_peak_strength": "JPEG-BAG",
+    "bag_std": "JPEG-BAG",
+    "srm_noise_p95_p10_ratio": "SRM",
+    "srm_noise_block_cv": "SRM",
+    "kp_cluster_compactness": "Kümelenme",
+    "kp_clustered_inlier_count": "Kümelenme",
 }
 
 VISUAL_KEYS: tuple[str, ...] = ("original", "ela", "heatmap_overlay")
@@ -199,7 +226,7 @@ def _grid_blocks(arr: np.ndarray, block_size: int = 16) -> list[np.ndarray]:
 
 
 def _stub_extract_features(image_path: str | Path) -> dict[str, float]:
-    """Compute deterministic placeholder features matching the V2 21-feature schema."""
+    """Compute deterministic placeholder features matching the V3 33-feature schema."""
     image_bgr = _read_jpeg_bgr(image_path)
     local_dev, grad = _compute_stub_maps(image_bgr)
 
@@ -259,6 +286,18 @@ def _stub_extract_features(image_path: str | Path) -> dict[str, float]:
         "sift_match_count": 0.0,
         "sift_inlier_count": 0.0,
         "sift_inlier_ratio": 0.0,
+        "ela_mq_peak_contrast": 0.0,
+        "ela_mq_std_spread": 0.0,
+        "ela_mq_q75_q95_ratio": 0.0,
+        "chroma_ela_max_block": 0.0,
+        "chroma_ela_peak_ratio": 0.0,
+        "chroma_noise_var_ratio": 0.0,
+        "bag_peak_strength": 0.0,
+        "bag_std": 0.0,
+        "srm_noise_p95_p10_ratio": 0.0,
+        "srm_noise_block_cv": 0.0,
+        "kp_cluster_compactness": 0.0,
+        "kp_clustered_inlier_count": 0.0,
     }
 
 
@@ -325,12 +364,25 @@ def _stub_generate_visuals(image_path: str | Path) -> dict[str, np.ndarray]:
 
 
 def extract_features(image_path: str | Path, *, strict_jpeg: bool = True) -> dict[str, float]:
-    """Extract and validate the 21 ordered V2 ImageTrace features."""
+    """Extract and validate the 33 ordered V3 ImageTrace features."""
     if strict_jpeg:
         _ensure_jpeg_file(image_path)
     real_fn = _load_real_callable("src.features", "extract_features")
     raw = real_fn(str(image_path)) if real_fn is not None else _stub_extract_features(image_path)
     return validate_features(raw, expected_names=FEATURE_NAMES)
+
+
+def extract_features_v2(image_path: str | Path, *, strict_jpeg: bool = True) -> dict[str, float]:
+    """Extract and validate the 21 ordered V2 ImageTrace features for ablation."""
+    if strict_jpeg:
+        _ensure_jpeg_file(image_path)
+    real_fn = _load_real_callable("src.features", "extract_features_v2")
+    raw = (
+        real_fn(str(image_path))
+        if real_fn is not None
+        else {k: _stub_extract_features(image_path)[k] for k in FEATURE_NAMES_V2}
+    )
+    return validate_features(raw, expected_names=FEATURE_NAMES_V2)
 
 
 def extract_features_v1(image_path: str | Path, *, strict_jpeg: bool = True) -> dict[str, float]:

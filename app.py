@@ -1,20 +1,23 @@
-"""ImageTrace Streamlit arayüzü (Faz 4 — v1).
+"""ImageTrace sade kullanıcı arayüzü.
 
-Yüklenen JPEG görüntülerde 4 aşamalı güvenlik kalkanı (boş dosya, <=10 MB,
-JPEG SOI başlığı, <=20 MP başlık çözünürlüğü), @st.cache_resource ile mtime_ns
-anahtarlı model paketi yükleme, kalibrasyon uyarılı karar kartı ve kapalı
-"Teknik Detaylar" kutusunda Baseline vs Random Forest V2 kıyası sunar.
+Arka planda 4 aşamalı JPEG güvenlik kalkanı, mtime_ns anahtarlı model önbelleği,
+şema/mod uyumluluk kontrolü ve birebir model çıkarım paritesi korunur.
+Son kullanıcıya sıfır teknik jargonla trafik ışığı sonuç kartı, büyüteçli tek
+büyük fotoğraf inceleyici ve fotoğrafa özel sade Türkçe rapor sunulur.
 """
 
 from __future__ import annotations
 
+import hashlib
+import html
 import io
+import json
 import os
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-import pandas as pd
 from PIL import Image
 import streamlit as st
 
@@ -24,59 +27,415 @@ from src.baseline_ip import (
     load_baseline_threshold,
     predict_baseline,
 )
+from src.forensic_explainer import (
+    ReportItem,
+    UserAnalysisReport,
+    analyze_image_for_user,
+)
 from src.train_rf import (
     DEFAULT_MODEL_PATH,
-    augment_v2_features_dict,
     load_model_bundle,
     predict_with_bundle,
 )
+from src.ui_visuals import (
+    draw_suspicious_regions,
+    render_interactive_magnifier,
+)
 from src.vision_bridge import (
-    FEATURE_GROUPS,
-    FEATURE_NAMES,
     FEATURE_SCHEMA_VERSION,
     extract_features,
     generate_visuals,
     get_vision_mode,
-    is_demo_mode,
 )
 
 MAX_FILE_SIZE_MB = 10
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_MEGAPIXELS = 20
 MAX_PIXELS = MAX_MEGAPIXELS * 1_000_000
+DEFAULT_DECISION_THRESHOLD = 0.40
 _JPEG_SOI = b"\xff\xd8\xff"
+_APP_ROOT = Path(__file__).resolve().parent
 MODEL_ENV_VAR = "IMAGETRACE_MODEL_PATH"
+USER_FEEDBACK_PATH = _APP_ROOT / "reports" / "user_feedback.jsonl"
+
+_VERDICT_STYLES: dict[str, dict[str, str]] = {
+    "low": {
+        "icon": "🟢",
+        "accent": "#16a34a",
+        "bg": "#f0fdf4",
+        "border": "#bbf7d0",
+        "badge_bg": "#dcfce7",
+        "title_color": "#14532d",
+        "bar_track": "#dcfce7",
+        "meter_label": "Düşük risk göstergesi",
+    },
+    "medium": {
+        "icon": "🟡",
+        "accent": "#d97706",
+        "bg": "#fffbeb",
+        "border": "#fde68a",
+        "badge_bg": "#fef3c7",
+        "title_color": "#78350f",
+        "bar_track": "#fef3c7",
+        "meter_label": "Orta risk göstergesi",
+    },
+    "high": {
+        "icon": "🔴",
+        "accent": "#dc2626",
+        "bg": "#fef2f2",
+        "border": "#fecaca",
+        "badge_bg": "#fee2e2",
+        "title_color": "#7f1d1d",
+        "bar_track": "#fee2e2",
+        "meter_label": "Yüksek risk göstergesi",
+    },
+}
+
+_ITEM_STYLES: dict[str, dict[str, str]] = {
+    "clean": {
+        "icon": "✅",
+        "bg": "#f0fdf4",
+        "border": "#dcfce7",
+    },
+    "warning": {
+        "icon": "⚠️",
+        "bg": "#fffbeb",
+        "border": "#fef3c7",
+    },
+    "info": {
+        "icon": "ℹ️",
+        "bg": "#f1f5f9",
+        "border": "#e2e8f0",
+    },
+}
+
+_PAGE_CSS = """<style>
+#MainMenu, footer, [data-testid="stToolbar"] {visibility: hidden; height: 0;}
+[data-testid="stHeader"] {background: transparent; height: 0;}
+.stApp {
+background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+color: #0f172a;
+font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+.block-container {
+max-width: 820px !important;
+padding-top: 2.2rem !important;
+padding-bottom: 2.8rem !important;
+padding-left: 1.25rem !important;
+padding-right: 1.25rem !important;
+}
+.it-header {
+text-align: center;
+margin: 0 auto 1.65rem auto;
+max-width: 640px;
+}
+.it-brand {
+display: inline-flex;
+align-items: center;
+justify-content: center;
+gap: 0.6rem;
+margin-bottom: 0.55rem;
+}
+.it-logo {
+width: 38px;
+height: 38px;
+border-radius: 12px;
+background: linear-gradient(135deg, #0f172a 0%, #334155 100%);
+display: inline-flex;
+align-items: center;
+justify-content: center;
+box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+}
+.it-title {
+font-size: 2.05rem;
+font-weight: 800;
+letter-spacing: -0.03em;
+color: #0f172a;
+line-height: 1.1;
+}
+.it-subtitle {
+margin: 0;
+font-size: 1.02rem;
+line-height: 1.5;
+color: #475569;
+font-weight: 400;
+}
+[data-testid="stFileUploader"] {
+margin-bottom: 1.1rem;
+}
+[data-testid="stFileUploader"] label {
+display: none !important;
+}
+[data-testid="stFileUploaderDropzone"] {
+background: #ffffff !important;
+border: 2px dashed #cbd5e1 !important;
+border-radius: 18px !important;
+padding: 1.6rem 1.4rem !important;
+box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04) !important;
+transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease !important;
+}
+[data-testid="stFileUploaderDropzone"]:hover {
+border-color: #64748b !important;
+background: #fcfdff !important;
+box-shadow: 0 8px 26px rgba(15, 23, 42, 0.07) !important;
+}
+[data-testid="stFileUploaderDropzone"] button {
+border-radius: 10px !important;
+font-weight: 600 !important;
+background: #0f172a !important;
+color: #ffffff !important;
+border: none !important;
+padding: 0.45rem 1rem !important;
+}
+[data-testid="stFileUploaderDropzone"] button:hover {
+background: #1e293b !important;
+}
+[data-testid="stFileUploaderDropzoneInstructions"] > div,
+[data-testid="stFileUploaderDropzoneInstructions"] span,
+[data-testid="stFileUploaderDropzoneInstructions"] small {
+display: none !important;
+}
+[data-testid="stFileUploaderDropzoneInstructions"] {
+display: flex !important;
+align-items: center !important;
+color: #64748b !important;
+font-size: 0 !important;
+}
+[data-testid="stFileUploaderDropzoneInstructions"]::after {
+content: "Sürükleyip bırakın · JPEG, en fazla 10 MB";
+font-size: 0.9rem !important;
+color: #64748b !important;
+font-weight: 500 !important;
+line-height: 1.4 !important;
+}
+[data-testid="stFileUploaderFile"] {
+background: #ffffff !important;
+border: 1px solid #e2e8f0 !important;
+border-radius: 12px !important;
+padding: 0.45rem 0.75rem !important;
+}
+.it-verdict-card {
+border-radius: 20px;
+padding: 1.35rem 1.5rem 1.25rem 1.5rem;
+margin: 0.5rem 0 1.15rem 0;
+box-shadow: 0 10px 28px rgba(15, 23, 42, 0.06);
+}
+.it-verdict-top {
+display: flex;
+align-items: center;
+justify-content: space-between;
+gap: 1rem;
+flex-wrap: wrap;
+margin-bottom: 0.9rem;
+}
+.it-verdict-left {
+display: flex;
+align-items: center;
+gap: 0.75rem;
+min-width: 0;
+}
+.it-verdict-icon {
+font-size: 1.7rem;
+line-height: 1;
+flex-shrink: 0;
+}
+.it-verdict-title {
+font-size: 1.35rem;
+font-weight: 750;
+letter-spacing: -0.02em;
+line-height: 1.2;
+}
+.it-verdict-pct {
+display: flex;
+align-items: baseline;
+gap: 0.25rem;
+padding: 0.38rem 0.85rem;
+border-radius: 999px;
+font-weight: 800;
+font-size: 1.2rem;
+letter-spacing: -0.02em;
+flex-shrink: 0;
+}
+.it-bar-track {
+width: 100%;
+height: 10px;
+border-radius: 999px;
+overflow: hidden;
+margin-bottom: 0.45rem;
+}
+.it-bar-fill {
+height: 100%;
+border-radius: 999px;
+transition: width 0.45s ease;
+}
+.it-bar-meta {
+display: flex;
+justify-content: space-between;
+font-size: 0.78rem;
+color: #64748b;
+margin-bottom: 0.85rem;
+font-weight: 500;
+}
+.it-verdict-summary {
+margin: 0;
+font-size: 0.97rem;
+line-height: 1.5;
+color: #1e293b;
+}
+.it-report-card {
+background: #ffffff;
+border: 1px solid #e2e8f0;
+border-radius: 20px;
+padding: 1.35rem 1.45rem 1.2rem 1.45rem;
+margin: 0.85rem 0 1.4rem 0;
+box-shadow: 0 10px 28px rgba(15, 23, 42, 0.05);
+}
+.it-report-header {
+display: flex;
+align-items: center;
+justify-content: space-between;
+gap: 0.75rem;
+flex-wrap: wrap;
+margin-bottom: 1rem;
+}
+.it-report-heading {
+font-size: 1.08rem;
+font-weight: 700;
+color: #0f172a;
+letter-spacing: -0.015em;
+}
+.it-scene-badge {
+display: inline-flex;
+align-items: center;
+gap: 0.35rem;
+padding: 0.32rem 0.78rem;
+border-radius: 999px;
+background: #f1f5f9;
+border: 1px solid #e2e8f0;
+color: #334155;
+font-size: 0.82rem;
+font-weight: 600;
+}
+.it-finding-list {
+display: flex;
+flex-direction: column;
+gap: 0.65rem;
+}
+.it-finding-row {
+display: flex;
+align-items: flex-start;
+gap: 0.75rem;
+padding: 0.82rem 0.95rem;
+border-radius: 14px;
+border: 1px solid #e2e8f0;
+}
+.it-finding-icon {
+font-size: 1.15rem;
+line-height: 1.35;
+flex-shrink: 0;
+}
+.it-finding-body {
+min-width: 0;
+flex: 1;
+}
+.it-finding-title {
+font-size: 0.94rem;
+font-weight: 700;
+color: #0f172a;
+margin-bottom: 0.16rem;
+line-height: 1.3;
+}
+.it-finding-summary {
+font-size: 0.9rem;
+color: #334155;
+line-height: 1.45;
+margin: 0;
+}
+.it-feedback-prompt {
+font-size: 0.94rem;
+font-weight: 600;
+color: #334155;
+margin: 0;
+line-height: 1.4;
+}
+.it-feedback-thanks {
+text-align: center;
+background: #f0fdf4;
+border: 1px solid #bbf7d0;
+color: #166534;
+border-radius: 14px;
+padding: 0.68rem 1rem;
+margin: 0 0 1.15rem 0;
+font-size: 0.92rem;
+font-weight: 600;
+}
+[data-testid="stVerticalBlockBorderWrapper"] {
+background: #ffffff !important;
+border-color: #e2e8f0 !important;
+border-radius: 16px !important;
+padding: 0.55rem 0.95rem !important;
+box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04) !important;
+margin-bottom: 0.9rem !important;
+}
+.stButton > button {
+border-radius: 10px !important;
+border: 1px solid #cbd5e1 !important;
+background: #f8fafc !important;
+color: #0f172a !important;
+font-weight: 600 !important;
+font-size: 0.88rem !important;
+padding: 0.38rem 0.85rem !important;
+transition: all 0.16s ease !important;
+box-shadow: none !important;
+}
+.stButton > button:hover {
+background: #ffffff !important;
+border-color: #64748b !important;
+color: #0f172a !important;
+}
+.it-disclaimer {
+text-align: center;
+font-size: 0.82rem;
+color: #64748b;
+margin: 0.4rem auto 0 auto;
+line-height: 1.45;
+}
+iframe[title="streamlit_components_v1.html"],
+[data-testid="stCustomComponentV1"] iframe {
+border: none !important;
+border-radius: 20px !important;
+display: block !important;
+margin: 0 auto !important;
+}
+</style>"""
 
 
 def resolve_model_path() -> Path:
     """Resolve active model path from env var override or default path."""
     override = os.environ.get(MODEL_ENV_VAR, "").strip()
-    return Path(override) if override else DEFAULT_MODEL_PATH
-
-
-def format_decision_label(label: int) -> str:
-    """Map binary class label to calm, non-absolute Turkish UI wording."""
-    if int(label) == 1:
-        return "Manipülasyon şüphesi"
-    return "Manipülasyon şüphesi düşük"
+    if override:
+        return Path(override)
+    if DEFAULT_MODEL_PATH.is_file():
+        return DEFAULT_MODEL_PATH
+    return _APP_ROOT / DEFAULT_MODEL_PATH
 
 
 def validate_uploaded_jpeg(raw_bytes: bytes) -> tuple[int, int]:
     """Validate JPEG header, byte size, and pixel count (<=20 MP) before full decode."""
     if not raw_bytes:
-        raise ValueError("Yüklenen dosya boş. Lütfen geçerli bir JPEG dosyası seçin.")
+        raise ValueError("Yüklenen dosya boş. Lütfen geçerli bir JPEG fotoğraf seçin.")
 
     if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
         size_mb = len(raw_bytes) / (1024 * 1024)
         raise ValueError(
-            f"Dosya boyutu limiti aşıldı ({size_mb:.2f} MB). "
-            f"Maksimum izin verilen boyut {MAX_FILE_SIZE_MB} MB'dir."
+            f"Dosya boyutu sınırı aşıldı ({size_mb:.2f} MB). "
+            f"En fazla {MAX_FILE_SIZE_MB} MB boyutunda fotoğraf yükleyebilirsiniz."
         )
 
     if not raw_bytes.startswith(_JPEG_SOI):
         raise ValueError(
-            "Dosya geçerli bir JPEG başlığına sahip değil "
-            "(uzantısı .jpg olsa da içerik JPEG değil)."
+            "Bu dosya geçerli bir JPEG fotoğrafı değil "
+            "(uzantısı .jpg olsa da içeriği farklı görünüyor)."
         )
 
     try:
@@ -84,20 +443,22 @@ def validate_uploaded_jpeg(raw_bytes: bytes) -> tuple[int, int]:
             width, height = img.size
     except Image.DecompressionBombError as exc:
         raise ValueError(
-            f"Görüntü çözünürlüğü güvenlik sınırını aşıyor (maksimum {MAX_MEGAPIXELS} MP)."
+            f"Fotoğraf çözünürlüğü güvenlik sınırını aşıyor (en fazla {MAX_MEGAPIXELS} MP)."
         ) from exc
     except (OSError, ValueError) as exc:
-        raise ValueError("JPEG başlığı okunamadı; dosya bozuk veya eksik olabilir.") from exc
+        raise ValueError(
+            "Fotoğraf dosyası okunamadı; dosya bozuk veya eksik olabilir."
+        ) from exc
 
     if width <= 0 or height <= 0:
-        raise ValueError("Görüntü boyutları geçersiz görünüyor.")
+        raise ValueError("Fotoğraf boyutları geçersiz görünüyor.")
 
     total_pixels = int(width) * int(height)
     if total_pixels > MAX_PIXELS:
         mp = total_pixels / 1_000_000.0
         raise ValueError(
-            f"Görüntü çözünürlüğü limiti aşıldı ({width}×{height} = {mp:.1f} MP). "
-            f"Maksimum izin verilen çözünürlük {MAX_MEGAPIXELS} MP'dir."
+            f"Fotoğraf çözünürlüğü sınırı aşıldı ({width}×{height} = {mp:.1f} MP). "
+            f"En fazla {MAX_MEGAPIXELS} MP boyutunda fotoğraf yükleyebilirsiniz."
         )
 
     return int(width), int(height)
@@ -150,8 +511,8 @@ def get_active_model_bundle(
     try:
         mtime_ns = model_path.stat().st_mtime_ns
         return _load_cached_bundle(str(model_path), mtime_ns), None
-    except Exception as exc:
-        return None, f"Model paketi yüklenemedi ({model_path}): {exc}"
+    except Exception:
+        return None, "Analiz hizmeti şu anda başlatılamadı. Lütfen biraz sonra tekrar deneyin."
 
 
 def analyze_uploaded_bytes(
@@ -160,8 +521,11 @@ def analyze_uploaded_bytes(
     *,
     baseline_threshold: float | None = None,
 ) -> dict[str, Any]:
-    """Validate, extract V2 features/visuals, and run RF + Baseline inference."""
+    """Validate JPEG bytes, extract features/visuals, run model & build user report."""
     width, height = validate_uploaded_jpeg(raw_bytes)
+
+    rf_label: int | None = None
+    rf_score: float | None = None
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir) / "uploaded.jpg"
@@ -169,10 +533,23 @@ def analyze_uploaded_bytes(
         features = extract_features(tmp_path)
         visuals = generate_visuals(tmp_path)
 
-    rf_label: int | None = None
-    rf_score: float | None = None
-    if bundle is not None and not check_bundle_compatibility(bundle):
-        rf_label, rf_score = predict_with_bundle(bundle, features)
+        if bundle is not None and not check_bundle_compatibility(bundle):
+            rf_label, rf_score = predict_with_bundle(bundle, features)
+
+        raw_threshold = bundle.get("decision_threshold") if bundle is not None else None
+        decision_threshold = (
+            float(raw_threshold)
+            if raw_threshold is not None
+            else DEFAULT_DECISION_THRESHOLD
+        )
+
+        user_report = analyze_image_for_user(
+            tmp_path,
+            features,
+            rf_score,
+            rf_label,
+            decision_threshold=decision_threshold,
+        )
 
     effective_threshold = (
         float(baseline_threshold)
@@ -185,6 +562,10 @@ def analyze_uploaded_bytes(
             predict_baseline([features[BASELINE_FEATURE]], effective_threshold)[0]
         )
 
+    original_rgb = visuals["original"]
+    regions_to_draw = user_report.regions if user_report.is_localized else ()
+    annotated_rgb = draw_suspicious_regions(original_rgb, regions_to_draw)
+
     return {
         "width": width,
         "height": height,
@@ -195,158 +576,207 @@ def analyze_uploaded_bytes(
         "rf_score": rf_score,
         "baseline_threshold": effective_threshold,
         "baseline_label": baseline_label,
+        "user_report": user_report,
+        "annotated_rgb": annotated_rgb,
     }
 
 
-def _render_decision_card(result: Mapping[str, Any]) -> None:
-    rf_label = result["rf_label"]
-    rf_score = result["rf_score"]
-    width = result["width"]
-    height = result["height"]
-    megapixels = result["megapixels"]
+def _render_header() -> None:
+    logo_svg = (
+        '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" '
+        'stroke="#f8fafc" stroke-width="2.2" stroke-linecap="round" '
+        'stroke-linejoin="round">'
+        '<circle cx="11" cy="11" r="7"/>'
+        '<path d="m20 20-3.8-3.8"/>'
+        '<circle cx="11" cy="11" r="2.2" fill="#38bdf8" stroke="none"/>'
+        "</svg>"
+    )
+    header_html = (
+        '<div class="it-header">'
+        '<div class="it-brand">'
+        f'<span class="it-logo">{logo_svg}</span>'
+        '<span class="it-title">ImageTrace</span>'
+        "</div>"
+        '<p class="it-subtitle">'
+        "Fotoğrafınızda düzenleme veya oynama izi olup olmadığını "
+        "saniyeler içinde kontrol edin."
+        "</p>"
+        "</div>"
+    )
+    st.markdown(header_html, unsafe_allow_html=True)
 
-    if rf_label is None or rf_score is None:
-        st.metric("Görüntü boyutu", f"{width} × {height} px", f"{megapixels:.2f} MP")
-        return
 
-    col_status, col_score, col_size = st.columns([2.2, 1.2, 1.2])
-    with col_status:
-        verdict = format_decision_label(rf_label)
-        if rf_label == 1:
-            st.warning(f"**Sonuç:** {verdict}")
+def _render_verdict_card(report: UserAnalysisReport) -> None:
+    style = _VERDICT_STYLES.get(report.verdict_level, _VERDICT_STYLES["medium"])
+    safe_pct = max(0, min(100, int(report.risk_percent)))
+    title_text = html.escape(str(report.verdict_title), quote=True)
+    summary_text = html.escape(str(report.verdict_summary), quote=True)
+    meter_label = html.escape(style["meter_label"], quote=True)
+
+    card_html = (
+        f'<div class="it-verdict-card" style="background:{style["bg"]};'
+        f'border:1px solid {style["border"]};">'
+        '<div class="it-verdict-top">'
+        '<div class="it-verdict-left">'
+        f'<span class="it-verdict-icon">{style["icon"]}</span>'
+        f'<span class="it-verdict-title" style="color:{style["title_color"]};">'
+        f"{title_text}</span>"
+        "</div>"
+        f'<span class="it-verdict-pct" style="background:{style["badge_bg"]};'
+        f'color:{style["title_color"]};">%{safe_pct}</span>'
+        "</div>"
+        f'<div class="it-bar-track" style="background:{style["bar_track"]};">'
+        f'<div class="it-bar-fill" style="width:{safe_pct}%;'
+        f'background:{style["accent"]};"></div>'
+        "</div>"
+        '<div class="it-bar-meta">'
+        f"<span>{meter_label}</span>"
+        "<span>%0 · %100</span>"
+        "</div>"
+        f'<p class="it-verdict-summary">{summary_text}</p>'
+        "</div>"
+    )
+    st.markdown(card_html, unsafe_allow_html=True)
+
+
+def _render_report_card(report: UserAnalysisReport) -> None:
+    scene_label = html.escape(str(report.scene_label), quote=True)
+    rows: list[str] = []
+    for item in report.findings:
+        if not isinstance(item, ReportItem):
+            item_status = str(getattr(item, "status", "info"))
+            item_title = str(getattr(item, "title", ""))
+            item_summary = str(getattr(item, "summary", ""))
         else:
-            st.success(f"**Sonuç:** {verdict}")
-    with col_score:
-        st.metric("Model skoru", f"{rf_score:.2f} / 1.00")
-    with col_size:
-        st.metric("Görüntü boyutu", f"{width} × {height} px", f"{megapixels:.2f} MP")
+            item_status = item.status
+            item_title = item.title
+            item_summary = item.summary
 
-    st.caption(
-        "Model skoru, Random Forest ağaçlarının manipülasyon yönündeki oy oranıdır "
-        "(0.00–1.00); kalibre edilmiş kesin olasılık veya adli kanıt değildir. "
-        "Isı haritası ve ELA panelleriyle birlikte değerlendirilmelidir."
+        style = _ITEM_STYLES.get(item_status, _ITEM_STYLES["info"])
+        rows.append(
+            f'<div class="it-finding-row" style="background:{style["bg"]};'
+            f'border-color:{style["border"]};">'
+            f'<span class="it-finding-icon">{style["icon"]}</span>'
+            '<div class="it-finding-body">'
+            f'<div class="it-finding-title">{html.escape(item_title, quote=True)}</div>'
+            f'<p class="it-finding-summary">{html.escape(item_summary, quote=True)}</p>'
+            "</div>"
+            "</div>"
+        )
+
+    findings_html = "".join(rows)
+    if not findings_html:
+        findings_html = (
+            '<div class="it-finding-row" style="background:#f1f5f9;border-color:#e2e8f0;">'
+            '<span class="it-finding-icon">ℹ️</span>'
+            '<div class="it-finding-body">'
+            '<div class="it-finding-title">Genel Değerlendirme</div>'
+            '<p class="it-finding-summary">'
+            "Fotoğraf genel olarak incelendi ve belirgin bir ek bulgu raporlanmadı."
+            "</p></div></div>"
+        )
+
+    card_html = (
+        '<div class="it-report-card">'
+        '<div class="it-report-header">'
+        '<span class="it-report-heading">İnceleme Özeti</span>'
+        f'<span class="it-scene-badge">{scene_label}</span>'
+        "</div>"
+        f'<div class="it-finding-list">{findings_html}</div>'
+        "</div>"
+    )
+    st.markdown(card_html, unsafe_allow_html=True)
+
+
+def _render_disclaimer() -> None:
+    st.markdown(
+        '<p class="it-disclaimer">'
+        "Bu sonuç görsel analiz göstergesidir; kesin adli kanıt yerine geçmez."
+        "</p>",
+        unsafe_allow_html=True,
     )
 
 
-def _render_technical_details(
-    result: Mapping[str, Any],
-    bundle: Mapping[str, Any] | None,
+def record_user_feedback(
+    report: UserAnalysisReport,
+    feedback_value: str,
+    *,
+    feedback_path: Path = USER_FEEDBACK_PATH,
+) -> dict[str, Any]:
+    """Append privacy-safe user feedback as a single JSON line (no image/path)."""
+    entry: dict[str, Any] = {
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "scene_type": str(report.scene_type),
+        "verdict_level": str(report.verdict_level),
+        "risk_percent": max(0, min(100, int(report.risk_percent))),
+        "feedback": str(feedback_value),
+    }
+    feedback_path.parent.mkdir(parents=True, exist_ok=True)
+    with feedback_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
+def _handle_feedback_click(
+    file_hash: str,
+    report: UserAnalysisReport,
+    feedback_value: str,
 ) -> None:
-    features: Mapping[str, float] = result["features"]
-    rf_label = result["rf_label"]
-    rf_score = result["rf_score"]
-    baseline_threshold = result["baseline_threshold"]
-    baseline_label = result["baseline_label"]
+    submitted: dict[str, str] = st.session_state.setdefault("feedback_submitted", {})
+    if file_hash in submitted:
+        return
+    record_user_feedback(report, feedback_value)
+    submitted[file_hash] = feedback_value
 
-    with st.expander(
-        "Teknik Detaylar — Model Karşılaştırması ve 21 Özellik (V2)",
-        expanded=False,
-    ):
-        comparison_rows: list[dict[str, str]] = []
-        if baseline_threshold is not None and baseline_label is not None:
-            ela_val = features[BASELINE_FEATURE]
-            comparison_rows.append(
-                {
-                    "Yöntem": f"Baseline ({BASELINE_FEATURE} > T)",
-                    "Karar": format_decision_label(baseline_label),
-                    "Skor / Kural": f"{ela_val:.3f} > {baseline_threshold:.3f}",
-                }
-            )
-        if rf_label is not None and rf_score is not None:
-            model_name = str(bundle.get("model_name", "Random Forest V2 (21)")) if bundle else "Random Forest V2 (21)"
-            rf_thresh = float(bundle.get("decision_threshold", 0.5)) if bundle else 0.5
-            comparison_rows.append(
-                {
-                    "Yöntem": model_name,
-                    "Karar": format_decision_label(rf_label),
-                    "Skor / Kural": f"Model skoru: {rf_score:.4f} (Eşik: {rf_thresh:.2f})",
-                }
-            )
 
-        if comparison_rows:
-            st.markdown("**Yöntem Karşılaştırması**")
-            st.dataframe(
-                pd.DataFrame(comparison_rows),
-                width="stretch",
-                hide_index=True,
-            )
-            if baseline_label is not None and rf_label is not None:
-                if baseline_label == rf_label:
-                    st.info("Baseline eşik kuralı ve Random Forest V2 bu görüntüde **aynı** kararı verdi.")
-                else:
-                    st.warning("Baseline eşik kuralı ve Random Forest V2 bu görüntüde **farklı** karar verdi; görsel panelleri dikkatle inceleyin.")
-
-        importances = bundle.get("feature_importances") if bundle is not None else None
-        if isinstance(importances, list) and importances:
-            display_features: Mapping[str, float] = (
-                augment_v2_features_dict(features)
-                if bundle.get("uses_derived_features", False)
-                else features
-            )
-            top_rows = []
-            for item in importances[:5]:
-                feat_name = str(item["feature"])
-                top_rows.append(
-                    {
-                        "Sıra": int(item["rank"]),
-                        "Özellik": feat_name,
-                        "Grup": str(item.get("group", FEATURE_GROUPS.get(feat_name, "Diğer"))),
-                        "Model Ağırlığı (%)": round(float(item["importance"]) * 100.0, 2),
-                        "Bu Fotoğraftaki Değer": round(float(display_features.get(feat_name, 0.0)), 6),
-                    }
-                )
-            st.markdown("**Modelin En Çok Güvendiği İlk 5 Özellik**")
-            st.dataframe(
-                pd.DataFrame(top_rows),
-                width="stretch",
-                hide_index=True,
-            )
-
-        st.markdown("**Tüm 21 Sayısal Özellik (V2)**")
-        feature_df = pd.DataFrame(
-            {
-                "Grup": [FEATURE_GROUPS[name] for name in FEATURE_NAMES],
-                "Özellik": list(FEATURE_NAMES),
-                "Değer": [round(features[name], 6) for name in FEATURE_NAMES],
-            }
+def _render_feedback_row(file_hash: str, report: UserAnalysisReport) -> None:
+    submitted: dict[str, str] = st.session_state.setdefault("feedback_submitted", {})
+    if file_hash in submitted:
+        st.markdown(
+            '<div class="it-feedback-thanks">'
+            "✓ Geri bildiriminiz kaydedildi, teşekkürler!"
+            "</div>",
+            unsafe_allow_html=True,
         )
-        st.dataframe(feature_df, width="stretch", hide_index=True)
+        return
 
-        if bundle is not None:
-            cv_sum = bundle.get("cv_summary", {})
-            sha_raw = bundle.get("manifest_sha256")
-            sha_prefix = str(sha_raw)[:12] if sha_raw else "—"
-            cv_f1 = cv_sum.get("mean_cv_f1")
-            cv_text = f"{float(cv_f1):.4f}" if cv_f1 is not None else "—"
-            st.caption(
-                f"Model künyesi: `{bundle.get('model_name', '—')}` | "
-                f"Şema: `v{bundle.get('feature_schema_version', '—')}` | "
-                f"Mod: `{bundle.get('vision_mode', '—')}` | "
-                f"Eğitim satırı: `{bundle.get('train_row_count', '—')}` | "
-                f"Eğitim CV F1: `{cv_text}` | "
-                f"Manifest SHA-256: `{sha_prefix}`"
+    short_key = file_hash[:12]
+    with st.container(border=True):
+        col_prompt, col_yes, col_no = st.columns(
+            [3.2, 1.0, 1.0],
+            vertical_alignment="center",
+        )
+        with col_prompt:
+            st.markdown(
+                '<p class="it-feedback-prompt">Bu tespit isabetli miydi?</p>',
+                unsafe_allow_html=True,
+            )
+        with col_yes:
+            st.button(
+                "Doğru",
+                key=f"fb_ok_{short_key}",
+                width="stretch",
+                on_click=_handle_feedback_click,
+                args=(file_hash, report, "correct"),
+            )
+        with col_no:
+            st.button(
+                "Yanlış",
+                key=f"fb_bad_{short_key}",
+                width="stretch",
+                on_click=_handle_feedback_click,
+                args=(file_hash, report, "incorrect"),
             )
 
 
 def main() -> None:
-    st.set_page_config(page_title="ImageTrace", layout="wide")
-    st.title("ImageTrace — Dijital Görüntü Manipülasyonu İnceleme")
-    st.write(
-        "Yüklenen JPEG görüntülerdeki sıkıştırma, gürültü, yapısal ve anahtar nokta "
-        "(ORB/SIFT) izlerini inceleyen açıklanabilir manipülasyon analiz aracı."
+    st.set_page_config(
+        page_title="ImageTrace",
+        page_icon="🔍",
+        layout="centered",
     )
-
-    if is_demo_mode():
-        st.warning(
-            "Demo modu aktif: Göktuğ'un görüntü işleme modülleri "
-            "(`src/features.py`, `src/heatmap.py`) henüz eklenmediği için "
-            "geçici demo çıktıları gösteriliyor."
-        )
-    else:
-        st.success(
-            "Gerçek görüntü işleme hattı aktif "
-            "(V2 — ELA, gürültü, yapısal + ORB/SIFT)."
-        )
+    st.markdown(_PAGE_CSS, unsafe_allow_html=True)
+    _render_header()
 
     model_path = resolve_model_path()
     bundle, load_err = get_active_model_bundle(model_path)
@@ -354,52 +784,48 @@ def main() -> None:
 
     if load_err is not None:
         st.error(load_err)
-    elif bundle is None:
-        st.info(
-            f"Eğitilmiş Random Forest modeli henüz bulunamadı (`{model_path}`). "
-            "Modeli eğitmek için repo kökünden `python -m src.train_rf` komutunu çalıştırın."
-        )
-    else:
-        compat_warnings = check_bundle_compatibility(bundle)
-        if compat_warnings:
-            st.warning(
-                "Yüklenen model paketi aktif ayarlarla uyumlu olmadığı için tahmin "
-                "devre dışı bırakıldı:\n- " + "\n- ".join(compat_warnings)
-            )
-        else:
+    elif bundle is not None:
+        if not check_bundle_compatibility(bundle):
             active_bundle = bundle
 
     uploaded_file = st.file_uploader(
-        f"Analiz edilecek JPEG fotoğrafı yükleyin (≤ {MAX_FILE_SIZE_MB} MB, ≤ {MAX_MEGAPIXELS} MP)",
+        "Fotoğraf seçin",
         type=["jpg", "jpeg"],
+        label_visibility="collapsed",
     )
 
     if uploaded_file is None:
+        _render_disclaimer()
         return
+
+    raw_bytes = uploaded_file.getvalue()
+    file_hash = hashlib.sha256(raw_bytes).hexdigest()
 
     try:
-        result = analyze_uploaded_bytes(uploaded_file.getvalue(), active_bundle)
+        with st.spinner("Fotoğrafınız inceleniyor..."):
+            result = analyze_uploaded_bytes(raw_bytes, active_bundle)
     except ValueError as exc:
-        st.error(f"Görüntü işlenemedi: {exc}")
+        st.error(f"Fotoğraf incelenemedi: {exc}")
+        _render_disclaimer()
         return
 
-    _render_decision_card(result)
+    user_report: UserAnalysisReport = result["user_report"]
+    original_rgb = result["visuals"]["original"]
+    annotated_rgb = result["annotated_rgb"]
+    has_regions = bool(user_report.is_localized and len(user_report.regions) > 0)
 
-    visuals = result["visuals"]
-    col_orig, col_ela, col_heat = st.columns(3)
-    with col_orig:
-        st.subheader("Orijinal Görüntü")
-        st.image(visuals["original"], width="stretch")
-    with col_ela:
-        st.subheader("ELA Analizi")
-        st.image(visuals["ela"], width="stretch")
-    with col_heat:
-        st.subheader("Şüpheli Bölgeler")
-        st.image(visuals["heatmap_overlay"], width="stretch")
+    _render_verdict_card(user_report)
 
-    st.caption("Isı haritası, sıkıştırma ve gürültü analizinde öne çıkan bölgeleri gösterir.")
+    html_str, height_px = render_interactive_magnifier(
+        original_rgb,
+        annotated_rgb,
+        has_regions=has_regions,
+    )
+    st.components.v1.html(html_str, height=height_px, scrolling=False)
 
-    _render_technical_details(result, active_bundle)
+    _render_report_card(user_report)
+    _render_feedback_row(file_hash, user_report)
+    _render_disclaimer()
 
 
 if __name__ == "__main__":

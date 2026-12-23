@@ -218,7 +218,7 @@ def plot_confusion_matrices(
     path = Path(out_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    fig, axes = plt.subplots(1, len(method_entries), figsize=(13.5, 4.4), dpi=150)
+    fig, axes = plt.subplots(1, len(method_entries), figsize=(max(13.5, 4.6 * len(method_entries)), 4.4), dpi=150)
     if len(method_entries) == 1:
         axes = [axes]
 
@@ -276,6 +276,8 @@ def plot_confusion_matrices(
 
 def build_error_analysis_markdown(report: Mapping[str, Any]) -> str:
     """Create a concise Turkish Markdown error-analysis report for Goktug & project docs."""
+    winner_entry = report["methods"].get("tuned_rf_v2", {})
+    winner_label = str(winner_entry.get("label", "Kazanan Model"))
     lines: list[str] = [
         "# ImageTrace — Final Test ve Hata Analizi Raporu (Faz 5)",
         "",
@@ -286,7 +288,7 @@ def build_error_analysis_markdown(report: Mapping[str, Any]) -> str:
         f"- **Manifest SHA-256:** `{report['manifest_sha256']}`",
         f"- **Test Örnek Sayısı:** `{report['n_test']}` (`pozitif={report['n_pos']}`, `negatif={report['n_neg']}`)",
         f"- **Baseline Eşiği (Kilitli CV):** `ela_max_block > {report['baseline_threshold']:.6f}`",
-        f"- **RF V2 Karar Eşiği (Kilitli OOF):** `score >= {report.get('v2_decision_threshold', 0.5):.2f}`",
+        f"- **Kazanan Model ({winner_label}) Karar Eşiği (Kilitli OOF):** `score >= {report.get('v2_decision_threshold', 0.5):.2f}`",
         "",
         "## 1. Yöntem Karşılaştırması (Held-Out `test`)",
         "",
@@ -337,7 +339,7 @@ def build_error_analysis_markdown(report: Mapping[str, Any]) -> str:
             f"`{st_m['false_alarm_rate'] * 100:.1f}%` | `{st_m['specificity'] * 100:.1f}%` |"
         )
 
-    lines.extend(["", "## 4. Göktuğ İçin FP / FN Hata Listesi (Tuned RF V2 — 21 Özellik)", ""])
+    lines.extend(["", f"## 4. Göktuğ İçin FP / FN Hata Listesi ({winner_label})", ""])
     v2_errors = report["v2_errors"]
     test_errs = [e for e in v2_errors if e["split"] == "test"]
     stress_errs = [e for e in v2_errors if e["split"] == "stress_test"]
@@ -345,7 +347,7 @@ def build_error_analysis_markdown(report: Mapping[str, Any]) -> str:
     lines.append(f"### 4.1 Held-Out `test` Hataları ({len(test_errs)} adet)")
     if not test_errs:
         lines.append("")
-        lines.append("Tuned RF V2, held-out `test` bölmesinde **sıfır hata** yaptı.")
+        lines.append(f"{winner_label}, held-out `test` bölmesinde **sıfır hata** yaptı.")
     else:
         lines.extend(
             [
@@ -364,7 +366,7 @@ def build_error_analysis_markdown(report: Mapping[str, Any]) -> str:
     lines.extend(["", f"### 4.2 `resaved_clean` Stres Testi Yanlış Alarmları ({len(stress_errs)} adet)"])
     if not stress_errs:
         lines.append("")
-        lines.append("Tuned RF V2, `resaved_clean` stres testinde **sıfır yanlış alarm** verdi.")
+        lines.append(f"{winner_label}, `resaved_clean` stres testinde **sıfır yanlış alarm** verdi.")
     else:
         lines.extend(
             [
@@ -582,11 +584,11 @@ def main() -> None:
         f"\nTek Seferlik Held-Out Test Özeti (n={report['n_test']}, "
         f"pozitif={report['n_pos']}, negatif={report['n_neg']}):"
     )
-    print(f"  {'Yöntem':<24} {'Acc':>7} {'Prec':>7} {'Recall':>7} {'F1':>7} {'ROC-AUC':>8} {'PR-AUC':>8}")
+    print(f"  {'Yöntem':<32} {'Acc':>7} {'Prec':>7} {'Recall':>7} {'F1':>7} {'ROC-AUC':>8} {'PR-AUC':>8}")
     for entry in report["methods"].values():
         m = entry["test_metrics"]
         print(
-            f"  {entry['label']:<24} {m['accuracy']:>7.4f} {m['precision']:>7.4f} "
+            f"  {entry['label']:<32} {m['accuracy']:>7.4f} {m['precision']:>7.4f} "
             f"{m['recall']:>7.4f} {m['f1']:>7.4f} "
             f"{(m['roc_auc'] or 0.0):>8.4f} {(m['pr_auc'] or 0.0):>8.4f}"
         )
@@ -597,14 +599,14 @@ def main() -> None:
         if st_m is None:
             continue
         print(
-            f"  {entry['label']:<24} FP={st_m['fp']}/{st_m['n_total']} "
+            f"  {entry['label']:<32} FP={st_m['fp']}/{st_m['n_total']} "
             f"(yanlış alarm={st_m['false_alarm_rate']*100:.1f}%, specificity={st_m['specificity']*100:.1f}%)"
         )
 
     print("\nÜretilen raporlar:")
     for key, path_str in report["artifacts"].items():
         print(f"  {key:<24}: {path_str}")
-    print(f"  V2 hata sayısı (test+stress): {len(report['v2_errors'])}")
+    print(f"  Kazanan model hata sayısı (test+stress): {len(report['v2_errors'])}")
 
 
 if __name__ == "__main__":

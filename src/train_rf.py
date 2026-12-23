@@ -1,16 +1,18 @@
-"""Random Forest training, CV ablation, GridSearchCV tuning, curves, and bundling (Adim 3.1-3.3).
+"""Random Forest / Ensemble training, CV ablation, GridSearchCV tuning, curves, and bundling.
 
-Evaluates default and group-safe GridSearchCV-tuned RandomForestClassifier models
-for V1 (13 basic features) and V2 (21 features including ORB/SIFT) on the exact
-same StratifiedGroupKFold validation folds produced by
-``src.baseline_ip.select_ela_threshold``, generates Feature Importance and OOF
-ROC/PR plots, exports ``rf_cv_results.json``, and packages the tuned V2 model
+Evaluates default and group-safe GridSearchCV-tuned tree-ensemble candidates
+across V1 (13), V2 (21), V3 (33 raw), and V3+Eng (51 engineered) features on the
+exact same StratifiedGroupKFold validation folds produced by
+``src.baseline_ip.select_ela_threshold``, selects the winner strictly by
+training OOF ROC-AUC (tie-break: OOF Macro-F1), generates Feature Importance and
+OOF ROC/PR plots, exports ``rf_cv_results.json``, and packages the winning model
 with metadata into a ``joblib`` bundle.
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import time
@@ -26,7 +28,13 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
+from sklearn.ensemble import (
+    ExtraTreesClassifier,
+    HistGradientBoostingClassifier,
+    RandomForestClassifier,
+    VotingClassifier,
+)
+from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -38,7 +46,7 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
-from sklearn.model_selection import GridSearchCV
+from sklearn.model_selection import GridSearchCV, StratifiedShuffleSplit
 
 from src.baseline_ip import (
     BASELINE_FEATURE,
@@ -55,12 +63,17 @@ from src.feature_cache import (
     ensure_feature_cache,
     extract_feature_matrix,
 )
+import src.vision_bridge as _vision_bridge
 from src.vision_bridge import (
     FEATURE_GROUPS,
     FEATURE_NAMES,
     FEATURE_NAMES_V1,
     FEATURE_SCHEMA_VERSION,
     get_vision_mode,
+)
+
+FEATURE_NAMES_V2: tuple[str, ...] = tuple(
+    getattr(_vision_bridge, "FEATURE_NAMES_V2", FEATURE_NAMES[:21])
 )
 
 DEFAULT_MODEL_PATH = Path("models/rf_model.joblib")
@@ -73,6 +86,11 @@ _GROUP_COLORS: dict[str, str] = {
     "Yapısal": "#1b9e77",
     "ORB": "#e7298a",
     "SIFT": "#2b8cbe",
+    "Çoklu-ELA": "#f97316",
+    "Kromatik": "#a855f7",
+    "JPEG-BAG": "#14b8a6",
+    "SRM": "#ef4444",
+    "Kümelenme": "#ec4899",
     "Türetilmiş": "#e6ab02",
 }
 _DEFAULT_GROUP_COLOR = "#666666"
@@ -87,8 +105,23 @@ DERIVED_FEATURE_NAMES: tuple[str, ...] = (
     "kp_inlier_ratio_max",
     "kp_inlier_count_sum",
     "kp_inlier_ratio_prod",
+    "ela_cv",
+    "ela_p95_to_mean",
+    "ela_block_cv",
+    "ela_std_to_block_std",
+    "noise_log_var",
+    "noise_log_std",
+    "ela_mean_per_edge",
+    "kp_match_to_kp_max",
 )
-FEATURE_NAMES_V2_ENG: tuple[str, ...] = FEATURE_NAMES + DERIVED_FEATURE_NAMES
+EXCLUDED_SHORTCUT_FEATURES: tuple[str, ...] = ("ela_mq_q75_q95_ratio",)
+FEATURE_NAMES_V3_TRAIN: tuple[str, ...] = tuple(
+    name for name in FEATURE_NAMES if name not in EXCLUDED_SHORTCUT_FEATURES
+)
+FEATURE_NAMES_V3_ENG: tuple[str, ...] = tuple(
+    name for name in (FEATURE_NAMES + DERIVED_FEATURE_NAMES) if name not in EXCLUDED_SHORTCUT_FEATURES
+)
+FEATURE_NAMES_V2_ENG: tuple[str, ...] = FEATURE_NAMES_V3_ENG
 ALL_FEATURE_GROUPS: dict[str, str] = {
     **FEATURE_GROUPS,
     **{name: "Türetilmiş" for name in DERIVED_FEATURE_NAMES},
@@ -96,10 +129,11 @@ ALL_FEATURE_GROUPS: dict[str, str] = {
 
 
 def augment_v2_features_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Append 10 deterministic ML-side derived features to a V2 feature DataFrame."""
+    """Append 18 deterministic ML-side derived features to a V2/V3 feature DataFrame."""
     out = df.copy()
     eps = 1e-6
     ela_mean = out["ela_mean"].astype(np.float64)
+    ela_std = out["ela_std"].astype(np.float64)
     ela_p95 = out["ela_p95"].astype(np.float64)
     ela_block_std = out["ela_block_std"].astype(np.float64)
     ela_max_block = out["ela_max_block"].astype(np.float64)
@@ -108,7 +142,11 @@ def augment_v2_features_df(df: pd.DataFrame) -> pd.DataFrame:
     noise_std = out["noise_block_var_std"].astype(np.float64)
     noise_ratio = out["noise_block_var_ratio"].astype(np.float64)
     edge_density = out["edge_density"].astype(np.float64)
+    orb_kp = out["orb_keypoint_count"].astype(np.float64)
+    orb_m = out["orb_match_count"].astype(np.float64)
     orb_inl = out["orb_inlier_count"].astype(np.float64)
+    sift_kp = out["sift_keypoint_count"].astype(np.float64)
+    sift_m = out["sift_match_count"].astype(np.float64)
     sift_inl = out["sift_inlier_count"].astype(np.float64)
     orb_r = out["orb_inlier_ratio"].astype(np.float64)
     sift_r = out["sift_inlier_ratio"].astype(np.float64)
@@ -123,6 +161,17 @@ def augment_v2_features_df(df: pd.DataFrame) -> pd.DataFrame:
     out["kp_inlier_ratio_max"] = np.maximum(orb_r, sift_r)
     out["kp_inlier_count_sum"] = orb_inl + sift_inl
     out["kp_inlier_ratio_prod"] = orb_r * sift_r
+    out["ela_cv"] = ela_std / (ela_mean + eps)
+    out["ela_p95_to_mean"] = ela_p95 / (ela_mean + eps)
+    out["ela_block_cv"] = ela_block_std / (ela_mean + eps)
+    out["ela_std_to_block_std"] = ela_std / (ela_block_std + eps)
+    out["noise_log_var"] = np.log1p(np.maximum(noise_var, 0.0))
+    out["noise_log_std"] = np.log1p(np.maximum(noise_std, 0.0))
+    out["ela_mean_per_edge"] = ela_mean / (edge_density + 1e-3)
+    out["kp_match_to_kp_max"] = np.maximum(
+        orb_m / (orb_kp + 1.0),
+        sift_m / (sift_kp + 1.0),
+    )
 
     derived_vals = out[list(DERIVED_FEATURE_NAMES)].to_numpy(dtype=np.float64)
     if not np.isfinite(derived_vals).all():
@@ -131,10 +180,11 @@ def augment_v2_features_df(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def augment_v2_features_dict(features: Mapping[str, Any]) -> dict[str, float]:
-    """Append the exact same 10 derived features to a single-image feature mapping."""
+    """Append the exact same 18 derived features to a single-image feature mapping."""
     out: dict[str, float] = {k: float(v) for k, v in features.items()}
     eps = 1e-6
     ela_mean = float(out["ela_mean"])
+    ela_std = float(out["ela_std"])
     ela_p95 = float(out["ela_p95"])
     ela_block_std = float(out["ela_block_std"])
     ela_max_block = float(out["ela_max_block"])
@@ -143,7 +193,11 @@ def augment_v2_features_dict(features: Mapping[str, Any]) -> dict[str, float]:
     noise_std = float(out["noise_block_var_std"])
     noise_ratio = float(out["noise_block_var_ratio"])
     edge_density = float(out["edge_density"])
+    orb_kp = float(out["orb_keypoint_count"])
+    orb_m = float(out["orb_match_count"])
     orb_inl = float(out["orb_inlier_count"])
+    sift_kp = float(out["sift_keypoint_count"])
+    sift_m = float(out["sift_match_count"])
     sift_inl = float(out["sift_inlier_count"])
     orb_r = float(out["orb_inlier_ratio"])
     sift_r = float(out["sift_inlier_ratio"])
@@ -159,6 +213,17 @@ def augment_v2_features_dict(features: Mapping[str, Any]) -> dict[str, float]:
         "kp_inlier_ratio_max": max(orb_r, sift_r),
         "kp_inlier_count_sum": orb_inl + sift_inl,
         "kp_inlier_ratio_prod": orb_r * sift_r,
+        "ela_cv": ela_std / (ela_mean + eps),
+        "ela_p95_to_mean": ela_p95 / (ela_mean + eps),
+        "ela_block_cv": ela_block_std / (ela_mean + eps),
+        "ela_std_to_block_std": ela_std / (ela_block_std + eps),
+        "noise_log_var": float(math.log1p(max(noise_var, 0.0))),
+        "noise_log_std": float(math.log1p(max(noise_std, 0.0))),
+        "ela_mean_per_edge": ela_mean / (edge_density + 1e-3),
+        "kp_match_to_kp_max": max(
+            orb_m / (orb_kp + 1.0),
+            sift_m / (sift_kp + 1.0),
+        ),
     }
     for k, v in derived.items():
         if not math.isfinite(v):
@@ -171,6 +236,34 @@ RF_PARAM_GRID: dict[str, list[Any]] = {
     "min_samples_leaf": [1, 3],
     "class_weight": [None, "balanced"],
 }
+HGB_PARAM_GRID: dict[str, list[Any]] = {
+    "max_iter": [200, 400],
+    "max_depth": [6, None],
+    "learning_rate": [0.05, 0.1],
+    "min_samples_leaf": [20, 40],
+    "class_weight": [None, "balanced"],
+}
+
+
+def _supports_n_jobs(estimator_cls: type) -> bool:
+    try:
+        return "n_jobs" in inspect.signature(estimator_cls.__init__).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _make_estimator(
+    estimator_cls: type,
+    *,
+    random_state: int,
+    params: Mapping[str, Any] | None = None,
+    n_jobs: int | None = None,
+) -> Any:
+    kwargs: dict[str, Any] = dict(params or {})
+    kwargs["random_state"] = random_state
+    if n_jobs is not None and _supports_n_jobs(estimator_cls):
+        kwargs["n_jobs"] = n_jobs
+    return estimator_cls(**kwargs)
 _REQUIRED_BUNDLE_KEYS: tuple[str, ...] = (
     "model",
     "model_name",
@@ -290,7 +383,12 @@ def evaluate_rf_cv(
         x_tr, y_tr = x_all.iloc[tr_idx], y_all[tr_idx]
         x_va, y_va = x_all.iloc[va_idx], y_all[va_idx]
 
-        model = estimator_cls(random_state=random_state, **effective_params)
+        model = _make_estimator(
+            estimator_cls,
+            random_state=random_state,
+            params=effective_params,
+            n_jobs=-1,
+        )
         model.fit(x_tr, y_tr)
 
         preds = model.predict(x_va).astype(np.int64)
@@ -360,9 +458,9 @@ def run_default_rf_comparison(
     )
     rf_v2 = evaluate_rf_cv(
         train_df,
-        FEATURE_NAMES,
+        FEATURE_NAMES_V2,
         cv_plan,
-        name="Random Forest V2 (21)",
+        name=f"Random Forest V2 ({len(FEATURE_NAMES_V2)})",
         random_state=random_state,
     )
     return baseline_res, rf_v1, rf_v2
@@ -388,14 +486,15 @@ def tune_rf_with_grid_search(
     effective_grid = dict(param_grid or RF_PARAM_GRID)
 
     scorer = make_scorer(f1_score, pos_label=POSITIVE_CLASS, zero_division=0)
+    base_estimator = _make_estimator(estimator_cls, random_state=random_state)
     grid = GridSearchCV(
-        estimator=estimator_cls(random_state=random_state),
+        estimator=base_estimator,
         param_grid=effective_grid,
         scoring=scorer,
         cv=list(cv_plan.folds),
         refit=True,
         return_train_score=True,
-        n_jobs=1,
+        n_jobs=-1,
     )
     grid.fit(x_all, y_all, groups=groups)
 
@@ -574,23 +673,198 @@ def predict_with_bundle(
     return pred_label, score
 
 
-def compute_feature_importances(
-    model: RandomForestClassifier,
+def evaluate_soft_voting_ensemble(
+    train_df: pd.DataFrame,
     feature_names: Sequence[str],
-) -> tuple[list[dict[str, Any]], dict[str, float]]:
-    """Compute ranked MDI (Gini) feature importances and group totals."""
-    names = list(feature_names)
-    importances = np.asarray(model.feature_importances_, dtype=np.float64)
-    if importances.shape[0] != len(names):
-        raise ValueError(
-            f"feature_importances_ uzunluğu ({importances.shape[0]}) "
-            f"özellik sayısıyla ({len(names)}) uyuşmuyor."
+    cv_plan: CvSplitPlan,
+    *,
+    rf_params: Mapping[str, Any],
+    et_params: Mapping[str, Any],
+    hgb_params: Mapping[str, Any],
+    name: str = "Ensemble RF+ET+HGB V3+Eng (51)",
+    random_state: int = DEFAULT_RANDOM_STATE,
+) -> RfTuningResult:
+    """Evaluate and refit a leak-free soft-voting ensemble strictly on ``cv_plan.folds``."""
+    x_all = extract_feature_matrix(train_df, feature_names)
+    y_all = train_df["label"].astype(np.int64).to_numpy()
+
+    def _build_ensemble(seed: int) -> VotingClassifier:
+        return VotingClassifier(
+            estimators=[
+                (
+                    "rf",
+                    _make_estimator(
+                        RandomForestClassifier,
+                        random_state=seed,
+                        params=rf_params,
+                        n_jobs=-1,
+                    ),
+                ),
+                (
+                    "et",
+                    _make_estimator(
+                        ExtraTreesClassifier,
+                        random_state=seed,
+                        params=et_params,
+                        n_jobs=-1,
+                    ),
+                ),
+                (
+                    "hgb",
+                    _make_estimator(
+                        HistGradientBoostingClassifier,
+                        random_state=seed,
+                        params=hgb_params,
+                    ),
+                ),
+            ],
+            voting="soft",
         )
-    tree_imps = np.array(
-        [est.feature_importances_ for est in model.estimators_],
-        dtype=np.float64,
+
+    oof_scores = np.full(len(train_df), np.nan, dtype=np.float64)
+    oof_preds = np.full(len(train_df), -1, dtype=np.int64)
+    fold_rows: list[dict[str, float]] = []
+    train_f1s: list[float] = []
+
+    for fold_idx, (tr_idx, va_idx) in enumerate(cv_plan.folds):
+        x_tr, y_tr = x_all.iloc[tr_idx], y_all[tr_idx]
+        x_va, y_va = x_all.iloc[va_idx], y_all[va_idx]
+
+        ens = _build_ensemble(random_state)
+        ens.fit(x_tr, y_tr)
+
+        tr_preds = ens.predict(x_tr).astype(np.int64)
+        train_f1s.append(float(f1_score(y_tr, tr_preds, pos_label=POSITIVE_CLASS, zero_division=0)))
+
+        preds = ens.predict(x_va).astype(np.int64)
+        scores = _positive_class_scores(ens, x_va)
+        oof_preds[va_idx] = preds
+        oof_scores[va_idx] = scores
+
+        fold_rows.append(
+            {
+                "fold": float(fold_idx),
+                "n_val": float(len(va_idx)),
+                "n_pos": float(int((y_va == POSITIVE_CLASS).sum())),
+                "accuracy": float(accuracy_score(y_va, preds)),
+                "precision": float(
+                    precision_score(y_va, preds, pos_label=POSITIVE_CLASS, zero_division=0)
+                ),
+                "recall": float(
+                    recall_score(y_va, preds, pos_label=POSITIVE_CLASS, zero_division=0)
+                ),
+                "f1": float(
+                    f1_score(y_va, preds, pos_label=POSITIVE_CLASS, zero_division=0)
+                ),
+            }
+        )
+
+    f1s = np.array([r["f1"] for r in fold_rows], dtype=np.float64)
+    precs = np.array([r["precision"] for r in fold_rows], dtype=np.float64)
+    recs = np.array([r["recall"] for r in fold_rows], dtype=np.float64)
+    accs = np.array([r["accuracy"] for r in fold_rows], dtype=np.float64)
+    best_params: dict[str, Any] = {
+        "voting": "soft",
+        "rf": dict(rf_params),
+        "et": dict(et_params),
+        "hgb": dict(hgb_params),
+    }
+    cv_summary = RfCvSummary(
+        name=name,
+        feature_names=tuple(feature_names),
+        params=best_params,
+        mean_cv_f1=float(f1s.mean()),
+        std_cv_f1=float(f1s.std()),
+        mean_cv_precision=float(precs.mean()),
+        mean_cv_recall=float(recs.mean()),
+        mean_cv_accuracy=float(accs.mean()),
+        fold_metrics=tuple(fold_rows),
+        oof_scores=oof_scores,
+        oof_preds=oof_preds,
     )
-    stds = tree_imps.std(axis=0)
+    decision_threshold, oof_threshold_metrics = select_oof_decision_threshold(y_all, oof_scores)
+    final_model = _build_ensemble(random_state)
+    final_model.fit(x_all, y_all)
+
+    return RfTuningResult(
+        name=name,
+        feature_names=tuple(feature_names),
+        best_params=best_params,
+        best_model=final_model,  # type: ignore[arg-type]
+        best_cv_summary=cv_summary,
+        best_train_f1=float(np.mean(train_f1s)),
+        grid_best_score=float(f1s.mean()),
+        grid_rows=(),
+        decision_threshold=decision_threshold,
+        oof_threshold_metrics=oof_threshold_metrics,
+    )
+
+
+def _model_uses_mdi(model: Any) -> bool:
+    """Return True when ``model`` exposes forest-level MDI ``feature_importances_``."""
+    return (
+        hasattr(model, "feature_importances_")
+        and hasattr(model, "estimators_")
+        and all(hasattr(est, "feature_importances_") for est in model.estimators_)
+    )
+
+
+def compute_feature_importances(
+    model: Any,
+    feature_names: Sequence[str],
+    *,
+    x_eval: pd.DataFrame | None = None,
+    y_eval: np.ndarray | None = None,
+    random_state: int = DEFAULT_RANDOM_STATE,
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Compute ranked feature importances (MDI for tree forests, permutation otherwise)."""
+    names = list(feature_names)
+    if _model_uses_mdi(model):
+        importances = np.asarray(model.feature_importances_, dtype=np.float64)
+        if importances.shape[0] != len(names):
+            raise ValueError(
+                f"feature_importances_ uzunluğu ({importances.shape[0]}) "
+                f"özellik sayısıyla ({len(names)}) uyuşmuyor."
+            )
+        tree_imps = np.array(
+            [est.feature_importances_ for est in model.estimators_],
+            dtype=np.float64,
+        )
+        stds = tree_imps.std(axis=0)
+    elif x_eval is not None and y_eval is not None:
+        x_sub = x_eval[names]
+        y_sub = np.asarray(y_eval, dtype=np.int64)
+        max_samples = 1500
+        if len(x_sub) > max_samples and len(set(y_sub.tolist())) == 2:
+            splitter = StratifiedShuffleSplit(
+                n_splits=1,
+                train_size=max_samples,
+                random_state=random_state,
+            )
+            idx, _ = next(splitter.split(x_sub, y_sub))
+            x_sub = x_sub.iloc[idx]
+            y_sub = y_sub[idx]
+        perm = permutation_importance(
+            model,
+            x_sub,
+            y_sub,
+            scoring="roc_auc",
+            n_repeats=5,
+            random_state=random_state,
+            n_jobs=-1,
+        )
+        raw_imp = np.maximum(np.asarray(perm.importances_mean, dtype=np.float64), 0.0)
+        raw_std = np.asarray(perm.importances_std, dtype=np.float64)
+        total_imp = float(raw_imp.sum())
+        if total_imp > 0.0:
+            importances = raw_imp / total_imp
+            stds = raw_std / total_imp
+        else:
+            importances = np.full(len(names), 1.0 / len(names), dtype=np.float64)
+            stds = np.zeros(len(names), dtype=np.float64)
+    else:
+        importances = np.full(len(names), 1.0 / len(names), dtype=np.float64)
+        stds = np.zeros(len(names), dtype=np.float64)
 
     items: list[dict[str, Any]] = []
     group_acc: dict[str, float] = {}
@@ -626,6 +900,8 @@ def plot_feature_importances(
     out_path: Path | str,
     *,
     title: str = "Özellik Önemi Sıralaması (Tuned RF V2 — 21 Özellik)",
+    x_label: str = "Ortalama Safsızlık Azaltma Önemi (MDI / Gini)",
+    footer_text: str = "Random Forest MDI (Gini) Önemi — Eğitim Seti (toplam = 1.000; nedensellik değil karar payıdır)",
 ) -> Path:
     """Render a horizontal group-colored bar chart of Random Forest importances."""
     if not ranked_importances:
@@ -644,15 +920,15 @@ def plot_feature_importances(
     x_limit = max_val * 1.18 if max_val > 0.0 else 1.0
     offset = x_limit * 0.012
 
-    fig_h = 9.0 if len(labels) > 21 else 7.2
-    fig, ax = plt.subplots(figsize=(9.5, fig_h), dpi=150)
+    fig_h = max(7.2, len(labels) * 0.27)
+    fig, ax = plt.subplots(figsize=(10.0, fig_h), dpi=150)
     y_pos = np.arange(len(labels))
     bars = ax.barh(y_pos, values, color=colors, edgecolor="white", linewidth=0.6)
 
     ax.set_yticks(y_pos)
     ax.set_yticklabels(labels, fontsize=9)
     ax.set_xlim(0.0, x_limit)
-    ax.set_xlabel("Ortalama Safsızlık Azaltma Önemi (MDI / Gini)", fontsize=10)
+    ax.set_xlabel(x_label, fontsize=10)
     ax.set_title(title, fontsize=12, fontweight="bold", pad=12)
     ax.grid(axis="x", linestyle="--", alpha=0.35)
     ax.set_axisbelow(True)
@@ -688,7 +964,7 @@ def plot_feature_importances(
     fig.text(
         0.01,
         0.005,
-        "Random Forest MDI (Gini) Önemi — Eğitim Seti (toplam = 1.000; nedensellik değil karar payıdır)",
+        footer_text,
         fontsize=8,
         color="#555555",
     )
@@ -795,7 +1071,7 @@ def plot_oof_roc_pr_curves(
     prevalence = float(curve_data["positive_prevalence"])
     series: Mapping[str, Mapping[str, Any]] = curve_data["series"]
 
-    fig, (ax_roc, ax_pr) = plt.subplots(1, 2, figsize=(11.5, 5.0), dpi=150)
+    fig, (ax_roc, ax_pr) = plt.subplots(1, 2, figsize=(12.4, 5.2), dpi=150)
 
     # Left: ROC Curve
     ax_roc.plot(
@@ -811,7 +1087,7 @@ def plot_oof_roc_pr_curves(
             item["fpr"],
             item["tpr"],
             color=item["color"],
-            linewidth=2.0,
+            linewidth=1.9,
             label=f"{item['label']} (AUC = {item['roc_auc']:.3f})",
         )
     ax_roc.set_xlim(-0.02, 1.02)
@@ -820,7 +1096,7 @@ def plot_oof_roc_pr_curves(
     ax_roc.set_ylabel("Doğru Pozitif Oranı (TPR / Recall)", fontsize=10)
     ax_roc.set_title("ROC Eğrisi (OOF — Eğitim CV)", fontsize=11.5, fontweight="bold")
     ax_roc.grid(True, linestyle="--", alpha=0.3)
-    ax_roc.legend(loc="lower right", fontsize=8.5, frameon=True)
+    ax_roc.legend(loc="lower right", fontsize=7.6, frameon=True)
 
     # Right: Precision-Recall Curve
     ax_pr.axhline(
@@ -835,7 +1111,7 @@ def plot_oof_roc_pr_curves(
             item["recall"],
             item["precision"],
             color=item["color"],
-            linewidth=2.0,
+            linewidth=1.9,
             label=f"{item['label']} (AP = {item['pr_auc']:.3f})",
         )
     ax_pr.set_xlim(-0.02, 1.02)
@@ -844,7 +1120,7 @@ def plot_oof_roc_pr_curves(
     ax_pr.set_ylabel("Precision (Kesinlik)", fontsize=10)
     ax_pr.set_title("Precision–Recall Eğrisi (OOF — Eğitim CV)", fontsize=11.5, fontweight="bold")
     ax_pr.grid(True, linestyle="--", alpha=0.3)
-    ax_pr.legend(loc="lower left", fontsize=8.5, frameon=True)
+    ax_pr.legend(loc="lower left", fontsize=7.6, frameon=True)
 
     fig.text(
         0.01,
@@ -895,6 +1171,7 @@ def build_rf_cv_report(
     artifacts: Mapping[str, str],
     extra_tuned: Mapping[str, tuple[RfTuningResult, str]] | None = None,
     selected_winner: str = "rf_v2",
+    importance_method: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the complete JSON-serializable CV, tuning, curve, and importance report."""
     cv_plan = baseline_res.cv_plan
@@ -965,7 +1242,9 @@ def build_rf_cv_report(
             },
         },
         "selected_winner": selected_winner,
+        "importance_method": importance_method,
         "feature_importances_v2": {
+            "method": importance_method,
             "ranked": [dict(item) for item in ranked_importances],
             "group_totals": {str(k): float(v) for k, v in group_totals.items()},
         },
@@ -990,6 +1269,8 @@ def _print_comparison(
     curve_data: Mapping[str, Any] | None = None,
     ranked_importances: Sequence[Mapping[str, Any]] | None = None,
     group_totals: Mapping[str, float] | None = None,
+    winner_label: str = "Tuned RF V2",
+    importance_method_label: str = "MDI / Gini",
 ) -> None:
     cv_plan = baseline_res.cv_plan
     print(
@@ -1053,17 +1334,17 @@ def _print_comparison(
             print(f"  {item['label']:<28} {item['roc_auc']:>8.4f}  {item['pr_auc']:>8.4f}")
 
     if ranked_importances:
-        print("\nEn Önemli 5 Özellik (Tuned RF V2 — MDI / Gini):")
-        for item in ranked_importances[:5]:
+        print(f"\nEn Önemli 10 Özellik ({winner_label} — {importance_method_label}):")
+        for item in ranked_importances[:10]:
             print(
-                f"  {item['rank']}. {item['feature']:<24} "
-                f"[{item['group']:<7}]  {item['importance']:.4f} (+/-{item['importance_std']:.4f})"
+                f"  {item['rank']}. {item['feature']:<26} "
+                f"[{item['group']:<10}]  {item['importance']:.4f} (+/-{item['importance_std']:.4f})"
             )
 
     if group_totals:
-        print("\nGrup Bazlı Toplam Önem (Tuned RF V2):")
+        print(f"\nGrup Bazlı Toplam Önem ({winner_label}):")
         for group, total in group_totals.items():
-            print(f"  {group:<10}: {total:.4f} ({total * 100:.1f}%)")
+            print(f"  {group:<12}: {total:.4f} ({total * 100:.1f}%)")
 
 
 def main() -> None:
@@ -1149,44 +1430,76 @@ def main() -> None:
     )
     tuned_v2 = tune_rf_with_grid_search(
         bundle.train_df,
-        FEATURE_NAMES,
+        FEATURE_NAMES_V2,
         baseline_res.cv_plan,
-        name="Tuned RF V2 (21)",
+        name=f"Tuned RF V2 ({len(FEATURE_NAMES_V2)})",
+        random_state=args.random_state,
+    )
+    tuned_v3 = tune_rf_with_grid_search(
+        bundle.train_df,
+        FEATURE_NAMES_V3_TRAIN,
+        baseline_res.cv_plan,
+        name=f"Tuned RF V3 ({len(FEATURE_NAMES_V3_TRAIN)})",
         random_state=args.random_state,
     )
     train_eng_df = augment_v2_features_df(bundle.train_df)
-    tuned_rf_eng = tune_rf_with_grid_search(
+    tuned_rf_v3_eng = tune_rf_with_grid_search(
         train_eng_df,
-        FEATURE_NAMES_V2_ENG,
+        FEATURE_NAMES_V3_ENG,
         baseline_res.cv_plan,
-        name="Tuned RF V2+Eng (31)",
+        name=f"Tuned RF V3+Eng ({len(FEATURE_NAMES_V3_ENG)})",
         random_state=args.random_state,
     )
-    tuned_et_eng = tune_rf_with_grid_search(
+    tuned_et_v3_eng = tune_rf_with_grid_search(
         train_eng_df,
-        FEATURE_NAMES_V2_ENG,
+        FEATURE_NAMES_V3_ENG,
         baseline_res.cv_plan,
-        name="Tuned ET V2+Eng (31)",
+        name=f"Tuned ET V3+Eng ({len(FEATURE_NAMES_V3_ENG)})",
         random_state=args.random_state,
         estimator_cls=ExtraTreesClassifier,
+    )
+    tuned_hgb_v3_eng = tune_rf_with_grid_search(
+        train_eng_df,
+        FEATURE_NAMES_V3_ENG,
+        baseline_res.cv_plan,
+        name=f"Tuned HGB V3+Eng ({len(FEATURE_NAMES_V3_ENG)})",
+        param_grid=HGB_PARAM_GRID,
+        random_state=args.random_state,
+        estimator_cls=HistGradientBoostingClassifier,
+    )
+    tuned_ens_v3_eng = evaluate_soft_voting_ensemble(
+        train_eng_df,
+        FEATURE_NAMES_V3_ENG,
+        baseline_res.cv_plan,
+        rf_params=tuned_rf_v3_eng.best_params,
+        et_params=tuned_et_v3_eng.best_params,
+        hgb_params=tuned_hgb_v3_eng.best_params,
+        name=f"Ensemble RF+ET+HGB V3+Eng ({len(FEATURE_NAMES_V3_ENG)})",
+        random_state=args.random_state,
     )
     curve_data = compute_oof_curve_metrics(
         bundle.train_df,
         tuned_v1,
         tuned_v2,
         extra_candidates=[
-            ("tuned_rf_v2_eng", tuned_rf_eng, "#2b8cbe"),
-            ("tuned_et_v2_eng", tuned_et_eng, "#e7298a"),
+            ("tuned_rf_v3", tuned_v3, "#14b8a6"),
+            ("tuned_rf_v3_eng", tuned_rf_v3_eng, "#2b8cbe"),
+            ("tuned_et_v3_eng", tuned_et_v3_eng, "#e7298a"),
+            ("tuned_hgb_v3_eng", tuned_hgb_v3_eng, "#e6ab02"),
+            ("tuned_ens_v3_eng", tuned_ens_v3_eng, "#111827"),
         ],
     )
 
     # Select winner strictly on training OOF ROC-AUC (tie-break: Macro-F1).
     candidates: list[tuple[str, RfTuningResult, str]] = [
         ("rf_v2", tuned_v2, "tuned_rf_v2"),
-        ("rf_v2_eng", tuned_rf_eng, "tuned_rf_v2_eng"),
-        ("et_v2_eng", tuned_et_eng, "tuned_et_v2_eng"),
+        ("rf_v3", tuned_v3, "tuned_rf_v3"),
+        ("rf_v3_eng", tuned_rf_v3_eng, "tuned_rf_v3_eng"),
+        ("et_v3_eng", tuned_et_v3_eng, "tuned_et_v3_eng"),
+        ("hgb_v3_eng", tuned_hgb_v3_eng, "tuned_hgb_v3_eng"),
+        ("ensemble_v3_eng", tuned_ens_v3_eng, "tuned_ens_v3_eng"),
     ]
-    winner_key, winner_result, winner_curve_key = max(
+    winner_key, winner_result, _winner_curve_key = max(
         candidates,
         key=lambda item: (
             round(float(curve_data["summary"][item[2]]["roc_auc"]), 4),
@@ -1194,9 +1507,18 @@ def main() -> None:
         ),
     )
 
+    y_train = bundle.train_df["label"].astype(np.int64).to_numpy()
+    winner_x_eval = (
+        train_eng_df[list(winner_result.feature_names)]
+        if any(name in DERIVED_FEATURE_NAMES for name in winner_result.feature_names)
+        else bundle.train_df[list(winner_result.feature_names)]
+    )
     ranked_importances, group_totals = compute_feature_importances(
         winner_result.best_model,
         winner_result.feature_names,
+        x_eval=winner_x_eval,
+        y_eval=y_train,
+        random_state=args.random_state,
     )
 
     saved_model = save_model_bundle(
@@ -1209,14 +1531,30 @@ def main() -> None:
         random_state=args.random_state,
         feature_importances=ranked_importances,
     )
+    uses_mdi = _model_uses_mdi(winner_result.best_model)
+    imp_method_key = "mdi" if uses_mdi else "permutation"
+    imp_method_label = "MDI / Gini" if uses_mdi else "Permutation / ROC-AUC"
+    imp_xlabel = (
+        "Ortalama Safsızlık Azaltma Önemi (MDI / Gini)"
+        if uses_mdi
+        else "Normalize Permütasyon Önemi (ROC-AUC düşüş payı)"
+    )
+    imp_footer = (
+        f"{type(winner_result.best_model).__name__} MDI (Gini) Önemi — Eğitim Seti "
+        "(toplam = 1.000; nedensellik değil karar payıdır)"
+        if uses_mdi
+        else "Permutation Importance (ROC-AUC, n_repeats=5) — Eğitim Alt Örneği "
+        "(toplam = 1.000; nedensellik değil karar payıdır)"
+    )
     saved_imp_plot = plot_feature_importances(
         ranked_importances,
         args.importance_plot,
         title=f"Özellik Önemi Sıralaması ({winner_result.name})",
+        x_label=imp_xlabel,
+        footer_text=imp_footer,
     )
     saved_curve_plot = plot_oof_roc_pr_curves(curve_data, args.roc_pr_plot)
 
-    y_train = bundle.train_df["label"].astype(np.int64).to_numpy()
     report = build_rf_cv_report(
         baseline_res=baseline_res,
         rf_v1=rf_v1,
@@ -1238,10 +1576,14 @@ def main() -> None:
             "roc_pr_plot": str(saved_curve_plot),
         },
         extra_tuned={
-            "rf_v2_eng": (tuned_rf_eng, "tuned_rf_v2_eng"),
-            "et_v2_eng": (tuned_et_eng, "tuned_et_v2_eng"),
+            "rf_v3": (tuned_v3, "tuned_rf_v3"),
+            "rf_v3_eng": (tuned_rf_v3_eng, "tuned_rf_v3_eng"),
+            "et_v3_eng": (tuned_et_v3_eng, "tuned_et_v3_eng"),
+            "hgb_v3_eng": (tuned_hgb_v3_eng, "tuned_hgb_v3_eng"),
+            "ensemble_v3_eng": (tuned_ens_v3_eng, "tuned_ens_v3_eng"),
         },
         selected_winner=winner_key,
+        importance_method=imp_method_key,
     )
     saved_report = write_rf_cv_report(report, args.report_out)
 
@@ -1261,14 +1603,16 @@ def main() -> None:
         curve_data=curve_data,
         ranked_importances=ranked_importances,
         group_totals=group_totals,
+        winner_label=winner_result.name,
+        importance_method_label=imp_method_label,
     )
-    print("\nGenişletilmiş Özellik Mühendisliği & Model Ailesi Kıyası (OOF):")
+    print("\nV3 Özellik Mühendisliği & Model Ailesi Kıyası (OOF):")
     for c_key, c_res, c_curve in candidates:
         m = curve_data["summary"][c_curve]
         om = c_res.oof_threshold_metrics or {}
         tag = "  <-- KAZANAN" if c_key == winner_key else ""
         print(
-            f"  {c_res.name:<24} ROC={m['roc_auc']:.4f}  PR={m['pr_auc']:.4f}  "
+            f"  {c_res.name:<32} ROC={m['roc_auc']:.4f}  PR={m['pr_auc']:.4f}  "
             f"t={c_res.decision_threshold:.2f}  MF1={om.get('oof_macro_f1', 0.0):.4f}  "
             f"BalAcc={om.get('oof_balanced_accuracy', 0.0):.4f}  params={c_res.best_params}{tag}"
         )
