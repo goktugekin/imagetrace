@@ -1,0 +1,252 @@
+{
+  "cols": [
+    "aff10",
+    "aff50",
+    "aff90",
+    "angle",
+    "angle_deviation",
+    "aniso",
+    "area",
+    "coherence",
+    "contrast",
+    "corr10",
+    "corr50",
+    "corr90",
+    "coverage",
+    "delta10",
+    "delta50",
+    "delta90",
+    "density",
+    "distance",
+    "exact",
+    "factor",
+    "fine10",
+    "fine50",
+    "fine90",
+    "fit10",
+    "fit25",
+    "fit50",
+    "fit75",
+    "fit90",
+    "flat_fraction",
+    "flow10",
+    "flow25",
+    "flow50",
+    "flow75",
+    "flow90",
+    "flow_err10",
+    "flow_err25",
+    "flow_err50",
+    "flow_err75",
+    "flow_err90",
+    "griderr",
+    "inliers",
+    "isoerr",
+    "lk10",
+    "lk50",
+    "lk90",
+    "mad",
+    "mass0_0.8",
+    "mass0_0.9",
+    "mass0_0.95",
+    "mass0_0.99",
+    "mass1_0.8",
+    "mass1_0.9",
+    "mass1_0.95",
+    "mass1_0.99",
+    "match",
+    "matching",
+    "median_bias",
+    "mirror",
+    "n0.08",
+    "n0.15",
+    "n0.3",
+    "n0.6",
+    "norm10",
+    "norm25",
+    "norm50",
+    "norm75",
+    "norm90",
+    "phaseerr",
+    "point10",
+    "point50",
+    "point90",
+    "reciprocal",
+    "reprojection",
+    "rho010",
+    "rho025",
+    "rho050",
+    "rho075",
+    "rho090",
+    "rho110",
+    "rho125",
+    "rho150",
+    "rho175",
+    "rho190",
+    "rmse",
+    "scale",
+    "sharp_ratio",
+    "shear",
+    "slope_diff",
+    "span",
+    "strong0",
+    "strong1",
+    "strong2",
+    "strong3",
+    "tone10",
+    "tone25",
+    "tone50",
+    "tone75",
+    "tone90",
+    "weak10",
+    "weak50",
+    "weak90"
+  ],
+  "threshold": 0.65,
+  "trials": [
+    {
+      "threshold": 0.75,
+      "stats": [
+        [
+          41,
+          4,
+          3,
+          0
+        ],
+        [
+          92,
+          6,
+          4,
+          0
+        ]
+      ],
+      "score": 7.0
+    },
+    {
+      "threshold": 0.65,
+      "stats": [
+        [
+          43,
+          4,
+          5,
+          0
+        ],
+        [
+          92,
+          6,
+          4,
+          0
+        ]
+      ],
+      "score": 9.0
+    },
+    {
+      "threshold": 0.55,
+      "stats": [
+        [
+          43,
+          4,
+          5,
+          0
+        ],
+        [
+          92,
+          8,
+          4,
+          2
+        ]
+      ],
+      "score": 6.0
+    },
+    {
+      "threshold": 0.45,
+      "stats": [
+        [
+          44,
+          5,
+          6,
+          1
+        ],
+        [
+          93,
+          9,
+          5,
+          3
+        ]
+      ],
+      "score": 5.0
+    },
+    {
+      "threshold": 0.35,
+      "stats": [
+        [
+          44,
+          7,
+          6,
+          3
+        ],
+        [
+          93,
+          12,
+          5,
+          6
+        ]
+      ],
+      "score": -100
+    },
+    {
+      "threshold": 0.85,
+      "stats": [
+        [
+          39,
+          4,
+          1,
+          0
+        ],
+        [
+          91,
+          6,
+          3,
+          0
+        ]
+      ],
+      "score": 4.0
+    },
+    {
+      "threshold": 0.95,
+      "stats": [
+        [
+          38,
+          4,
+          0,
+          0
+        ],
+        [
+          91,
+          6,
+          3,
+          0
+        ]
+      ],
+      "score": 3.0
+    },
+    {
+      "threshold": 1.01,
+      "stats": [
+        [
+          38,
+          4,
+          0,
+          0
+        ],
+        [
+          88,
+          6,
+          0,
+          0
+        ]
+      ],
+      "score": 0.0
+    }
+  ]
+}

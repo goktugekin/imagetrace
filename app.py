@@ -13,14 +13,20 @@ import html
 import io
 import json
 import os
+import subprocess
 import tempfile
+
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+import cv2
+import numpy as np
 from PIL import Image
 import streamlit as st
 
+from motor.imagetrace_plus import analyze_bytes
+from src.joint_decision import joint_decision
 from src.baseline_ip import (
     BASELINE_FEATURE,
     DEFAULT_BASELINE_REPORT_PATH,
@@ -57,39 +63,6 @@ _JPEG_SOI = b"\xff\xd8\xff"
 _APP_ROOT = Path(__file__).resolve().parent
 MODEL_ENV_VAR = "IMAGETRACE_MODEL_PATH"
 USER_FEEDBACK_PATH = _APP_ROOT / "reports" / "user_feedback.jsonl"
-
-_VERDICT_STYLES: dict[str, dict[str, str]] = {
-    "low": {
-        "icon": "🟢",
-        "accent": "#16a34a",
-        "bg": "#f0fdf4",
-        "border": "#bbf7d0",
-        "badge_bg": "#dcfce7",
-        "title_color": "#14532d",
-        "bar_track": "#dcfce7",
-        "meter_label": "Düşük risk göstergesi",
-    },
-    "medium": {
-        "icon": "🟡",
-        "accent": "#d97706",
-        "bg": "#fffbeb",
-        "border": "#fde68a",
-        "badge_bg": "#fef3c7",
-        "title_color": "#78350f",
-        "bar_track": "#fef3c7",
-        "meter_label": "Orta risk göstergesi",
-    },
-    "high": {
-        "icon": "🔴",
-        "accent": "#dc2626",
-        "bg": "#fef2f2",
-        "border": "#fecaca",
-        "badge_bg": "#fee2e2",
-        "title_color": "#7f1d1d",
-        "bar_track": "#fee2e2",
-        "meter_label": "Yüksek risk göstergesi",
-    },
-}
 
 _ITEM_STYLES: dict[str, dict[str, str]] = {
     "clean": {
@@ -598,45 +571,24 @@ def _render_header() -> None:
         '<span class="it-title">ImageTrace</span>'
         "</div>"
         '<p class="it-subtitle">'
-        "Fotoğrafınızda düzenleme veya oynama izi olup olmadığını "
-        "saniyeler içinde kontrol edin."
+        "Aynı fotoğrafta düzenleme izlerini ve kopyalanmış bölgeleri inceleyin."
         "</p>"
         "</div>"
     )
     st.markdown(header_html, unsafe_allow_html=True)
 
 
-def _render_verdict_card(report: UserAnalysisReport) -> None:
-    style = _VERDICT_STYLES.get(report.verdict_level, _VERDICT_STYLES["medium"])
-    safe_pct = max(0, min(100, int(report.risk_percent)))
-    title_text = html.escape(str(report.verdict_title), quote=True)
-    summary_text = html.escape(str(report.verdict_summary), quote=True)
-    meter_label = html.escape(style["meter_label"], quote=True)
-
-    card_html = (
-        f'<div class="it-verdict-card" style="background:{style["bg"]};'
-        f'border:1px solid {style["border"]};">'
-        '<div class="it-verdict-top">'
-        '<div class="it-verdict-left">'
-        f'<span class="it-verdict-icon">{style["icon"]}</span>'
-        f'<span class="it-verdict-title" style="color:{style["title_color"]};">'
-        f"{title_text}</span>"
-        "</div>"
-        f'<span class="it-verdict-pct" style="background:{style["badge_bg"]};'
-        f'color:{style["title_color"]};">%{safe_pct}</span>'
-        "</div>"
-        f'<div class="it-bar-track" style="background:{style["bar_track"]};">'
-        f'<div class="it-bar-fill" style="width:{safe_pct}%;'
-        f'background:{style["accent"]};"></div>'
-        "</div>"
-        '<div class="it-bar-meta">'
-        f"<span>{meter_label}</span>"
-        "<span>%0 · %100</span>"
-        "</div>"
-        f'<p class="it-verdict-summary">{summary_text}</p>'
-        "</div>"
-    )
-    st.markdown(card_html, unsafe_allow_html=True)
+def render_decision(title, note):
+    accent, bg = {
+        "Şüpheli": ("#9f1239", "#fff1f2"),
+        "İnceleme gerekli": ("#854d0e", "#fffbeb"),
+        "Alarm yok": ("#065f46", "#ecfdf5"),
+    }[title]
+    st.markdown(f"""<div role="status" style="background:{bg};border:1px solid {accent}40;
+        border-left:5px solid {accent};border-radius:14px;padding:16px 20px">
+        <div style="font-size:.77rem;letter-spacing:.09em;font-weight:700;color:{accent}">ORTAK KARAR</div>
+        <div style="font-size:1.55rem;font-weight:750;color:{accent};margin:3px 0">{title}</div>
+        <div style="font-size:.95rem;color:#334155">{note}</div></div>""",unsafe_allow_html=True)
 
 
 def _render_report_card(report: UserAnalysisReport) -> None:
@@ -702,6 +654,7 @@ def record_user_feedback(
     feedback_value: str,
     *,
     feedback_path: Path = USER_FEEDBACK_PATH,
+    joint_title: str | None = None,
 ) -> dict[str, Any]:
     """Append privacy-safe user feedback as a single JSON line (no image/path)."""
     entry: dict[str, Any] = {
@@ -711,6 +664,8 @@ def record_user_feedback(
         "risk_percent": max(0, min(100, int(report.risk_percent))),
         "feedback": str(feedback_value),
     }
+    if joint_title is not None:
+        entry["joint_decision"] = joint_title
     feedback_path.parent.mkdir(parents=True, exist_ok=True)
     with feedback_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -721,15 +676,16 @@ def _handle_feedback_click(
     file_hash: str,
     report: UserAnalysisReport,
     feedback_value: str,
+    joint_title: str,
 ) -> None:
     submitted: dict[str, str] = st.session_state.setdefault("feedback_submitted", {})
     if file_hash in submitted:
         return
-    record_user_feedback(report, feedback_value)
+    record_user_feedback(report, feedback_value, joint_title=joint_title)
     submitted[file_hash] = feedback_value
 
 
-def _render_feedback_row(file_hash: str, report: UserAnalysisReport) -> None:
+def _render_feedback_row(file_hash: str, report: UserAnalysisReport, joint_title: str) -> None:
     submitted: dict[str, str] = st.session_state.setdefault("feedback_submitted", {})
     if file_hash in submitted:
         st.markdown(
@@ -757,7 +713,7 @@ def _render_feedback_row(file_hash: str, report: UserAnalysisReport) -> None:
                 key=f"fb_ok_{short_key}",
                 width="stretch",
                 on_click=_handle_feedback_click,
-                args=(file_hash, report, "correct"),
+                args=(file_hash, report, "correct", joint_title),
             )
         with col_no:
             st.button(
@@ -765,66 +721,92 @@ def _render_feedback_row(file_hash: str, report: UserAnalysisReport) -> None:
                 key=f"fb_bad_{short_key}",
                 width="stretch",
                 on_click=_handle_feedback_click,
-                args=(file_hash, report, "incorrect"),
+                args=(file_hash, report, "incorrect", joint_title),
             )
 
 
+def analyze_combined(raw_bytes: bytes, bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Run both engines on the same validated bytes, without re-encoding."""
+    issues = check_bundle_compatibility(bundle)
+    if issues or get_vision_mode() != "real":
+        raise ValueError(" ".join(issues) or "Gerçek görüntü işleme modülleri gerekli.")
+    result = analyze_uploaded_bytes(raw_bytes, bundle)
+    plus = analyze_bytes(raw_bytes)
+    result["jpeg_plus"] = plus
+    result["joint_decision"] = joint_decision(result["rf_label"], plus["decision"])
+    return result
+
+
 def main() -> None:
-    st.set_page_config(
-        page_title="ImageTrace",
-        page_icon="🔍",
-        layout="centered",
-    )
+    st.set_page_config(page_title="ImageTrace", page_icon="🔍", layout="centered")
     st.markdown(_PAGE_CSS, unsafe_allow_html=True)
     _render_header()
-
     model_path = resolve_model_path()
     bundle, load_err = get_active_model_bundle(model_path)
-    active_bundle: Mapping[str, Any] | None = None
-
-    if load_err is not None:
-        st.error(load_err)
-    elif bundle is not None:
-        if not check_bundle_compatibility(bundle):
-            active_bundle = bundle
-
-    uploaded_file = st.file_uploader(
-        "Fotoğraf seçin",
-        type=["jpg", "jpeg"],
-        label_visibility="collapsed",
-    )
-
-    if uploaded_file is None:
-        _render_disclaimer()
+    if load_err or bundle is None:
+        st.error(load_err or "Model dosyası bulunamadı. models/rf_model.joblib dosyasını kontrol edin.")
         return
 
-    raw_bytes = uploaded_file.getvalue()
+    choice = st.radio(
+        "Görüntü kaynağı", ["Fotoğraf yükle", "Orijinal örnek", "Düzenlenmiş örnek"],
+        horizontal=True, label_visibility="collapsed",
+    )
+    if choice == "Fotoğraf yükle":
+        uploaded = st.file_uploader("Fotoğraf seçin", type=["jpg", "jpeg"], max_upload_size=MAX_FILE_SIZE_MB)
+        st.caption("JPEG · En fazla 10 MB ve 20 megapiksel")
+        if uploaded is None:
+            st.session_state.pop("analysis", None)
+            _render_disclaimer()
+            return
+        raw_bytes = uploaded.getvalue()
+    else:
+        name = "demo_original.jpg" if choice == "Orijinal örnek" else "demo_spliced.jpg"
+        raw_bytes = (_APP_ROOT / "demo_samples" / name).read_bytes()
+
     file_hash = hashlib.sha256(raw_bytes).hexdigest()
+    key = (file_hash, str(model_path), model_path.stat().st_mtime_ns)
+    cached = st.session_state.get("analysis")
+    if cached is None or cached[0] != key:
+        st.session_state.pop("analysis", None)
+        try:
+            with st.spinner("Düzenleme izleri ve eşleşen bölgeler inceleniyor…"):
+                result = analyze_combined(raw_bytes, bundle)
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, cv2.error) as exc:
+            st.error(f"Analiz tamamlanamadı. {exc}")
+            return
+        st.session_state.analysis = (key, result)
+    else:
+        result = cached[1]
 
-    try:
-        with st.spinner("Fotoğrafınız inceleniyor..."):
-            result = analyze_uploaded_bytes(raw_bytes, active_bundle)
-    except ValueError as exc:
-        st.error(f"Fotoğraf incelenemedi: {exc}")
-        _render_disclaimer()
-        return
-
-    user_report: UserAnalysisReport = result["user_report"]
-    original_rgb = result["visuals"]["original"]
-    annotated_rgb = result["annotated_rgb"]
-    has_regions = bool(user_report.is_localized and len(user_report.regions) > 0)
-
-    _render_verdict_card(user_report)
-
-    html_str, height_px = render_interactive_magnifier(
-        original_rgb,
-        annotated_rgb,
-        has_regions=has_regions,
-    )
-    st.components.v1.html(html_str, height=height_px, scrolling=False)
-
-    _render_report_card(user_report)
-    _render_feedback_row(file_hash, user_report)
+    title, note = result["joint_decision"]
+    render_decision(title, note)
+    plus = result["jpeg_plus"]
+    mask = plus["heat"] > 0
+    report = result["user_report"]
+    heat, original, findings = st.tabs(["Isı haritası", "Orijinal", "İnceleme bulguları"])
+    with heat:
+        html_str, height_px = render_interactive_magnifier(
+            result["visuals"]["original"], plus["heatmap_overlay"], has_regions=bool(mask.any())
+        )
+        st.components.v1.html(html_str, height=height_px, scrolling=False)
+        if mask.any():
+            st.caption("Renkli alanlar kaynak ve kopyayı birlikte gösterebilir. Renkler olasılık belirtmez.")
+        else:
+            st.caption("İşaretlenebilen bir kopyalama bölgesi bulunamadı. Orijinal görüntü gösteriliyor.")
+        st.download_button(
+            "Bölge maskesini indir", cv2.imencode(".png", mask.astype(np.uint8)*255)[1].tobytes(),
+            "maske.png", "image/png", on_click="ignore",
+        )
+    with original:
+        st.image(result["visuals"]["original"], width="stretch")
+    with findings:
+        st.image(result["annotated_rgb"], width="stretch")
+        _render_report_card(report)
+    with st.expander("Karar nasıl veriliyor?"):
+        st.write("Düzenleme modeli ve kopyalama analizi birlikte alarm verirse Şüpheli, "
+                 "ikisi de alarm vermezse Alarm yok sonucu gösterilir. Bulgular ayrışırsa "
+                 "İnceleme gerekli sonucu verilir. Ortak bir yüzde hesaplanmaz.")
+    _render_feedback_row(file_hash, report, title)
     _render_disclaimer()
 
 
