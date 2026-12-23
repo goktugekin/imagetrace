@@ -782,6 +782,8 @@ def main() -> None:
     render_decision(title, note)
     plus = result["jpeg_plus"]
     mask = plus["heat"] > 0
+    if title == "Alarm yok" and mask.any():
+        st.caption("İşaretli alanlar bölge adayıdır. Son karar bu adayları alarm olarak kabul etmedi.")
     report = result["user_report"]
     heat, original, findings = st.tabs(["Isı haritası", "Orijinal", "İnceleme bulguları"])
     with heat:
@@ -803,9 +805,9 @@ def main() -> None:
         st.image(result["annotated_rgb"], width="stretch")
         _render_report_card(report)
     with st.expander("Karar nasıl veriliyor?"):
-        st.write("Düzenleme modeli ve kopyalama analizi birlikte alarm verirse Şüpheli, "
-                 "ikisi de alarm vermezse Alarm yok sonucu gösterilir. Bulgular ayrışırsa "
-                 "İnceleme gerekli sonucu verilir. Ortak bir yüzde hesaplanmaz.")
+        st.write("Ana kararı JPEG Plus verir. Bölge skoru karar eşiğine en fazla 0,02 uzaklıktaysa "
+                 "düzenleme modelinin kararı kullanılır. Isı haritası sadece JPEG Plus bölgelerini gösterir. "
+                 "Eksik analizler için inceleme istenir.")
     _render_feedback_row(file_hash, report, title)
     _render_disclaimer()
 

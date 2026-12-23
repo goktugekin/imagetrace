@@ -18,12 +18,7 @@ Linux ve macOS üzerinde Python yolu `.venv/bin/python` olur. Yükleme sınırı
 
 ## Ortak karar
 
-| Düzenleme modeli | JPEG Plus | Sonuç |
-| --- | --- | --- |
-| Alarm | Alarm | Şüpheli |
-| Alarm yok | Alarm yok | Alarm yok |
-| Alarm | Alarm yok | İnceleme gerekli |
-| Alarm yok | Alarm | İnceleme gerekli |
+Ana kararı JPEG Plus verir. Bölge skoru, ilgili filtrenin karar eşiğine en fazla 0,02 uzaklıktaysa düzenleme modelinin kararı belirleyici olur. Bölge skoru yoksa JPEG Plus kararı korunur. Isı haritası yalnızca JPEG Plus tarafından işaretlenen bölgeleri gösterir.
 
 Ek ağ önceki sonuca geri dönerse uygulama inceleme ister. Bir motor çalışmazsa eksik analizle kesin sonuç verilmez. İki skorun ortalaması alınmaz. Tek başına bu sonuç adli kanıt oluşturmaz.
 
