@@ -21,8 +21,7 @@ Thumbs.db
 data/*
 !data/.gitkeep
 models/*.joblib
-models/mediapipe/*.task
-models/mediapipe/*.tflite
+!models/rf_model.joblib
 reports/user_feedback.jsonl
 
 # Personal study notes
