@@ -1,0 +1,10 @@
+numpy
+opencv-python
+pandas
+scikit-learn==1.10.0
+matplotlib
+streamlit>=1.69
+joblib
+mediapipe
+pillow>=10
+torch>=2.6

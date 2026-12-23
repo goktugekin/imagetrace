@@ -1,0 +1,91 @@
+{
+  "external_dir": "data\\external_eval_v1",
+  "model_path": "models\\rf_model.joblib",
+  "model_manifest_sha256": "f82f2ebb548da1b5fe3395d787c9958590d7bd52adc9327233c16d7297edcca2",
+  "model_train_row_count": 9825,
+  "rf_decision_threshold": 0.36,
+  "baseline_threshold": 3.52734375,
+  "overlap_with_training": 0,
+  "counts": {
+    "clean": 20,
+    "splice": 15,
+    "copy_move": 15,
+    "resaved_clean": 10
+  },
+  "baseline": {
+    "metrics": {
+      "n": 50,
+      "tn": 16,
+      "fp": 4,
+      "fn": 24,
+      "tp": 6,
+      "accuracy": 0.44,
+      "precision": 0.6,
+      "recall": 0.2,
+      "f1": 0.3,
+      "roc_auc": 0.54,
+      "pr_auc": 0.6302024706346057
+    },
+    "breakdown": {
+      "none": {
+        "n": 20,
+        "fp": 4,
+        "specificity": 0.8
+      },
+      "splice": {
+        "n": 15,
+        "fn": 12,
+        "recall": 0.2
+      },
+      "copy_move": {
+        "n": 15,
+        "fn": 12,
+        "recall": 0.2
+      }
+    },
+    "resaved_clean": {
+      "n": 10,
+      "fp": 0,
+      "false_alarm_rate": 0.0,
+      "specificity": 1.0
+    }
+  },
+  "rf_v2": {
+    "metrics": {
+      "n": 50,
+      "tn": 18,
+      "fp": 2,
+      "fn": 20,
+      "tp": 10,
+      "accuracy": 0.56,
+      "precision": 0.8333333333333334,
+      "recall": 0.3333333333333333,
+      "f1": 0.47619047619047616,
+      "roc_auc": 0.6983333333333334,
+      "pr_auc": 0.8078215109325086
+    },
+    "breakdown": {
+      "none": {
+        "n": 20,
+        "fp": 2,
+        "specificity": 0.9
+      },
+      "splice": {
+        "n": 15,
+        "fn": 13,
+        "recall": 0.13333333333333333
+      },
+      "copy_move": {
+        "n": 15,
+        "fn": 7,
+        "recall": 0.5333333333333333
+      }
+    },
+    "resaved_clean": {
+      "n": 10,
+      "fp": 3,
+      "false_alarm_rate": 0.3,
+      "specificity": 0.7
+    }
+  }
+}
