@@ -8,3 +8,4 @@ joblib
 mediapipe
 pillow>=10
 torch>=2.6
+torchvision

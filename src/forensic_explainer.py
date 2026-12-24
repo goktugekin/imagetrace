@@ -1,10 +1,12 @@
-"""ImageTrace Seviye 1 Adli ve Sahne Analiz Motoru (V3).
+"""ImageTrace V4 Adli, Yapay Zekâ ve Sahne Analiz Motoru.
 
-Görüntüden `src.ip_pipeline.analyze_raw` (ve varsa `analyze_v3_maps`) ile
+Görüntüden ``src.ip_pipeline.analyze_raw`` (ve varsa ``analyze_v3_maps``) ile
 şüphe haritasını üretir; MediaPipe Tasks (yüz 468/478 nokta, vücut 33 nokta
 ve selfie ön plan segmentasyonu) veya zarif OpenCV geri dönüşü ile sahneyi
-sınıflandırır; çift kilitli etiketleme ve doğal etken korumalarıyla normal
-kullanıcı için sıfır teknik jargonlu Türkçe rapor döndürür.
+sınıflandırır. V4 ile birlikte Uzman 2 (yapay zekâ üretim tespiti), Uzman 3
+(öğrenilmiş yerel bölge maskesi ve temiz selfie koruması) ve JPEG Plus
+kopyalama uyarısını birleştirerek her teşhis türüne özgü, tekrar etmeyen,
+sıfır teknik jargonlu doğal Türkçe rapor döndürür.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import threading
-from typing import Mapping
+from typing import Any, Mapping
 
 import cv2
 import numpy as np
@@ -46,11 +48,44 @@ _MIN_FACE_LUMINANCE = 45.0
 _BG_PERSON_OVERLAP_MAX = 0.25
 _LOCK_OVERLAP_MIN = 0.40
 
+# Öğrenilmiş bölge uzmanı eşikleri
+_REGION_CLEAN_GUARD = 0.40
+_REGION_DETECT_MIN = 0.48
+_REGION_HIGH_MIN = 0.62
+_REGION_MASK_PEAK_MIN = 0.45
+
 _SCENE_LABELS: dict[str, str] = {
     "portrait": "Portre / Yüz Fotoğrafı",
     "full_body": "Boydan Kişi Fotoğrafı",
     "nature": "Doğa / Açık Hava",
     "general": "Genel Fotoğraf",
+}
+
+_EDIT_KEY_TO_LABEL: dict[str, str] = {
+    "eyes": "Göz çevresi",
+    "nose": "Burun bölgesi",
+    "lips": "Dudak bölgesi",
+    "skin": "Cilt dokusu",
+    "waist": "Bel çevresi",
+    "background": "Arka plan",
+}
+
+_EDIT_KEY_TO_DIAGNOSIS: dict[str, str] = {
+    "eyes": "eyes_retouch",
+    "nose": "nose_reshape",
+    "lips": "lips_edit",
+    "skin": "skin_filter",
+    "waist": "waist_reshape",
+    "background": "background_splice",
+}
+
+_LABEL_TO_DIAGNOSIS: dict[str, str] = {
+    "Göz çevresi": "eyes_retouch",
+    "Burun bölgesi": "nose_reshape",
+    "Dudak bölgesi": "lips_edit",
+    "Cilt dokusu": "skin_filter",
+    "Bel çevresi": "waist_reshape",
+    "Arka plan": "background_splice",
 }
 
 # MediaPipe FaceMesh / FaceLandmarker indeks kümeleri (468 ve 478 nokta uyumlu)
@@ -83,22 +118,23 @@ class SuspiciousRegion:
 
 @dataclass(frozen=True)
 class ReportItem:
-    title: str         # Sade başlık (ör. "Göz ve Yüz Bölgesi", "Renk Tonu ve Filtre")
+    title: str         # Sade başlık (ör. "Göz ve Yüz Bölgesi", "Sentetik Üretim İzleri")
     status: str        # "clean" | "warning" | "info"
     summary: str       # Günlük Türkçe 1 net cümle (sıfır teknik jargon)
 
 
 @dataclass(frozen=True)
 class UserAnalysisReport:
-    verdict_level: str          # "low" | "medium" | "high"
-    verdict_title: str          # "Oynama İzi Görülmedi" | "İncelenmesi Önerilir" | "Düzenleme İzleri Tespit Edildi"
+    verdict_level: str          # "low" | "medium" | "high" | "ai"
+    verdict_title: str          # Dinamik sade Türkçe başlık
     verdict_summary: str        # 1 sade Türkçe özet cümle
     risk_percent: int           # 0..100
     scene_type: str             # "portrait" | "full_body" | "nature" | "general"
     scene_label: str            # "Portre / Yüz Fotoğrafı" | "Boydan Kişi Fotoğrafı" | "Doğa / Açık Hava" | "Genel Fotoğraf"
-    is_localized: bool          # True -> halka çiz; False -> global/temiz, halka çizme
+    is_localized: bool          # True -> halka çiz; False -> global/temiz/ai, halka çizme
     regions: tuple[SuspiciousRegion, ...]
     findings: tuple[ReportItem, ...]
+    diagnosis_kind: str = "clean"
 
 
 @dataclass
@@ -140,6 +176,25 @@ class _RawRegion:
     is_copy_pair: bool = False
 
 
+@dataclass(frozen=True)
+class _ParsedRegionExpert:
+    available: bool
+    edit_prob: float
+    edit_types: dict[str, float]
+    top_edits: tuple[tuple[str, float], ...]
+    mask_map: np.ndarray | None
+
+
+@dataclass(frozen=True)
+class _ParsedAiExpert:
+    available: bool
+    p_ai: float
+    p_real: float
+    p_classic: float
+    ai_threshold: float
+    pred_class: str
+
+
 # Thread-safe tembel yüklenen algılayıcılar
 _DETECTOR_LOCK = threading.Lock()
 _FACE_LANDMARKER = None
@@ -148,6 +203,73 @@ _POSE_LANDMARKER = None
 _POSE_INIT_FAILED = False
 _SELFIE_SEGMENTER = None
 _SELFIE_INIT_FAILED = False
+
+
+def _is_finite_num(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _clamp01(value: object, default: float = 0.0) -> float:
+    if not _is_finite_num(value):
+        return default
+    return float(max(0.0, min(1.0, float(value))))
+
+
+def _parse_ai_result(ai_result: Mapping[str, Any] | None) -> _ParsedAiExpert:
+    if not isinstance(ai_result, Mapping) or not bool(ai_result.get("available")):
+        return _ParsedAiExpert(False, 0.0, 0.0, 0.0, 0.60, "")
+    return _ParsedAiExpert(
+        available=True,
+        p_ai=_clamp01(ai_result.get("p_ai"), 0.0),
+        p_real=_clamp01(ai_result.get("p_real"), 0.0),
+        p_classic=_clamp01(ai_result.get("p_classic"), 0.0),
+        ai_threshold=_clamp01(ai_result.get("ai_threshold"), 0.60),
+        pred_class=str(ai_result.get("pred_class", "") or ""),
+    )
+
+
+def _parse_region_result(region_result: Mapping[str, Any] | None) -> _ParsedRegionExpert:
+    if not isinstance(region_result, Mapping) or not bool(region_result.get("available")):
+        return _ParsedRegionExpert(False, 0.0, {}, (), None)
+
+    raw_types = region_result.get("edit_types") or {}
+    clean_types: dict[str, float] = {}
+    if isinstance(raw_types, Mapping):
+        for k, v in raw_types.items():
+            key = str(k).strip().lower()
+            if key in _EDIT_KEY_TO_LABEL:
+                clean_types[key] = _clamp01(v, 0.0)
+
+    raw_top = region_result.get("top_edits") or ()
+    parsed_top: list[tuple[str, float]] = []
+    for item in raw_top:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            key = str(item[0]).strip().lower()
+            if key in _EDIT_KEY_TO_LABEL:
+                parsed_top.append((key, _clamp01(item[1], 0.0)))
+    if not parsed_top and clean_types:
+        parsed_top = sorted(clean_types.items(), key=lambda kv: kv[1], reverse=True)
+    else:
+        parsed_top.sort(key=lambda kv: kv[1], reverse=True)
+
+    mask_obj = region_result.get("mask_map")
+    mask_map: np.ndarray | None = None
+    if mask_obj is not None:
+        try:
+            arr = np.asarray(mask_obj, dtype=np.float32)
+            if arr.ndim == 2 and arr.size > 0:
+                arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
+                mask_map = np.clip(arr, 0.0, 1.0)
+        except Exception:
+            mask_map = None
+
+    return _ParsedRegionExpert(
+        available=True,
+        edit_prob=_clamp01(region_result.get("edit_prob"), 0.0),
+        edit_types=clean_types,
+        top_edits=tuple(parsed_top),
+        mask_map=mask_map,
+    )
 
 
 def _normalize(values: np.ndarray) -> np.ndarray:
@@ -326,7 +448,6 @@ def _detect_person_mask(image_rgb: np.ndarray, orig_shape: tuple[int, int]) -> n
     if conf.shape[:2] != (height, width):
         conf = cv2.resize(conf, (width, height), interpolation=cv2.INTER_LINEAR)
     mask = (conf >= 0.50).astype(np.uint8) * 255
-    # Çok küçük gürültülü kişi maskelerini yok say.
     if cv2.countNonZero(mask) < int(0.01 * height * width):
         return None
     return mask
@@ -580,10 +701,10 @@ def _resolve_verdict(
     features: Mapping[str, float],
 ) -> tuple[str, str, int, float]:
     """Trafik ışığı kararını, başlığı, risk yüzdesini ve kullanılan skoru hesapla."""
-    t = float(decision_threshold) if math.isfinite(float(decision_threshold)) else 0.40
+    t = float(decision_threshold) if _is_finite_num(decision_threshold) else 0.40
     t = float(np.clip(t, 0.0, 1.0))
 
-    if model_score is not None and math.isfinite(float(model_score)):
+    if model_score is not None and _is_finite_num(model_score):
         score = float(np.clip(float(model_score), 0.0, 1.0))
     elif model_label is not None:
         if int(model_label) == 1:
@@ -616,7 +737,7 @@ def _resolve_verdict(
 
 
 def _safe_v3_maps(image_bgr: np.ndarray):
-    """Varsa `src.ip_pipeline.analyze_v3_maps` çıktısını güvenle al."""
+    """Varsa ``src.ip_pipeline.analyze_v3_maps`` çıktısını güvenle al."""
     fn = getattr(ip, "analyze_v3_maps", None)
     if fn is None:
         return None
@@ -627,7 +748,7 @@ def _safe_v3_maps(image_bgr: np.ndarray):
 
 
 def _safe_detailed_keypoints(image_bgr: np.ndarray):
-    """Varsa `src.keypoint_features.measure_detailed` çıktısını güvenle al."""
+    """Varsa ``src.keypoint_features.measure_detailed`` çıktısını güvenle al."""
     fn = getattr(kp, "measure_detailed", None)
     if fn is None:
         return None
@@ -642,7 +763,7 @@ def _filter_bilateral_face_pairs(
     face: _FaceMasks | None,
     orig_shape: tuple[int, int],
 ) -> list:
-    """Doğal yüz simetrisinden kaynaklanan sol↔sağ göz/yüz eşleşmelerini ele."""
+    """Doğal yüz simetrisinden kaynaklanan sol<->sağ göz/yüz eşleşmelerini ele."""
     if not clustered_pairs:
         return []
     if face is None:
@@ -663,7 +784,7 @@ def _filter_bilateral_face_pairs(
         ix2 = int(np.clip(round(x2), 0, width - 1))
         iy2 = int(np.clip(round(y2), 0, height - 1))
 
-        # Kural A: Bir nokta sol gözde, diğeri sağ gözde (doğal göz↔göz simetrisi)
+        # Kural A: Bir nokta sol gözde, diğeri sağ gözde (doğal göz<->göz simetrisi)
         if left_eye is not None and right_eye is not None:
             l1 = left_eye[iy1, ix1] > 0
             r1 = right_eye[iy1, ix1] > 0
@@ -701,7 +822,6 @@ def _regions_from_copy_clusters(
     src_pts = np.asarray([p[0] for p in clustered_pairs], dtype=np.float32)
     dst_pts = np.asarray([p[1] for p in clustered_pairs], dtype=np.float32)
 
-    # Kümelenmiş kaynak ve hedef bulutları belirgin şekilde ayrıysa iki nokta atışı halka çıkar.
     def _build_cloud(pts: np.ndarray) -> _RawRegion | None:
         if len(pts) < 3:
             return None
@@ -750,6 +870,104 @@ def _regions_from_copy_clusters(
     return out[:_MAX_REGIONS]
 
 
+def _extract_regions_from_learned_mask(
+    mask_map: np.ndarray,
+    orig_shape: tuple[int, int],
+    edit_key: str,
+    severity: str,
+) -> list[SuspiciousRegion]:
+    """Uzman 3 olasılık haritasından nokta atışı SuspiciousRegion halkaları çıkar."""
+    height, width = orig_shape
+    if height <= 0 or width <= 0:
+        return []
+    resized = (
+        cv2.resize(mask_map, (width, height), interpolation=cv2.INTER_LINEAR)
+        if mask_map.shape[:2] != (height, width)
+        else mask_map
+    )
+    peak = float(np.max(resized))
+    if not math.isfinite(peak) or peak < _REGION_MASK_PEAK_MIN:
+        return []
+
+    label = _EDIT_KEY_TO_LABEL.get(edit_key, "Şüpheli alan")
+    thr = max(0.36, peak * 0.58)
+    binary = (resized >= thr).astype(np.uint8)
+    k = max(3, int(round(min(height, width) * 0.01)))
+    if k % 2 == 0:
+        k += 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    cleaned = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+    cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel)
+    if not np.any(cleaned):
+        cleaned = binary
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
+    total = float(height * width)
+    candidates: list[tuple[float, SuspiciousRegion]] = []
+
+    for label_id in range(1, num_labels):
+        x, y, w, h, area = stats[label_id]
+        area_ratio = float(area) / max(1.0, total)
+        if area_ratio < 0.0005:
+            continue
+        comp_mask = labels == label_id
+        vals = resized[comp_mask]
+        comp_peak = float(vals.max())
+        if comp_peak < _REGION_MASK_PEAK_MIN * 0.88:
+            continue
+
+        ys, xs = np.nonzero(comp_mask)
+        weights = np.clip(vals - thr + 0.05, 0.01, None)
+        cx_px = float(np.average(xs, weights=weights))
+        cy_px = float(np.average(ys, weights=weights))
+        rx = float(np.clip((w * 0.58) / max(1.0, float(width)), 0.045, 0.34))
+        ry = float(np.clip((h * 0.58) / max(1.0, float(height)), 0.045, 0.34))
+        cx = float(np.clip(cx_px / max(1, width - 1), 0.0, 1.0))
+        cy = float(np.clip(cy_px / max(1, height - 1), 0.0, 1.0))
+        rank_score = comp_peak * float(np.mean(vals)) * min(math.sqrt(area_ratio / 0.01), 1.8)
+        candidates.append(
+            (
+                rank_score,
+                SuspiciousRegion(
+                    cx=cx,
+                    cy=cy,
+                    rx=rx,
+                    ry=ry,
+                    intensity=float(np.clip(comp_peak, 0.0, 1.0)),
+                    label=label,
+                    severity=severity,
+                ),
+            )
+        )
+
+    if not candidates:
+        py, px = np.unravel_index(int(np.argmax(resized)), resized.shape)
+        return [
+            SuspiciousRegion(
+                cx=float(np.clip(px / max(1, width - 1), 0.0, 1.0)),
+                cy=float(np.clip(py / max(1, height - 1), 0.0, 1.0)),
+                rx=0.09,
+                ry=0.09,
+                intensity=float(np.clip(peak, 0.0, 1.0)),
+                label=label,
+                severity=severity,
+            )
+        ]
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    selected: list[SuspiciousRegion] = []
+    for _score, cand in candidates:
+        if len(selected) >= _MAX_REGIONS:
+            break
+        if any(
+            math.hypot(cand.cx - prev.cx, cand.cy - prev.cy) < 0.70 * max(prev.rx, prev.ry, cand.rx, cand.ry)
+            for prev in selected
+        ):
+            continue
+        selected.append(cand)
+    return selected
+
+
 def _extract_localized_regions(susp_map: np.ndarray, verdict_level: str) -> tuple[bool, list[_RawRegion]]:
     """Yüksek şüphe piksellerinden dar ve belirgin yerel odakları çıkar."""
     if verdict_level == "low":
@@ -795,7 +1013,7 @@ def _extract_localized_regions(susp_map: np.ndarray, verdict_level: str) -> tupl
         if not (_MIN_REGION_AREA_RATIO <= area_ratio <= _MAX_REGION_AREA_RATIO):
             continue
 
-        comp_mask = (labels == label_id)
+        comp_mask = labels == label_id
         values = susp_map[comp_mask]
         peak = float(values.max())
         mean_val = float(values.mean())
@@ -841,9 +1059,7 @@ def _extract_localized_regions(susp_map: np.ndarray, verdict_level: str) -> tupl
             break
         overlaps_existing = False
         for prev in selected:
-            dx = cand.cx - prev.cx
-            dy = cand.cy - prev.cy
-            dist = math.hypot(dx, dy)
+            dist = math.hypot(cand.cx - prev.cx, cand.cy - prev.cy)
             if dist < 0.75 * max(prev.rx, prev.ry, cand.rx, cand.ry):
                 overlaps_existing = True
                 break
@@ -854,7 +1070,6 @@ def _extract_localized_regions(susp_map: np.ndarray, verdict_level: str) -> tupl
 
 
 def _region_overlap_fraction(region_mask: np.ndarray, target_mask: np.ndarray) -> float:
-    """Şüpheli alanın ne kadarının hedef maske içinde kaldığını [0, 1] ölç."""
     reg_area = float(cv2.countNonZero(region_mask))
     if reg_area <= 0.0 or not np.any(target_mask):
         return 0.0
@@ -863,7 +1078,6 @@ def _region_overlap_fraction(region_mask: np.ndarray, target_mask: np.ndarray) -
 
 
 def _min_overlap_fraction(region_mask: np.ndarray, target_mask: np.ndarray) -> float:
-    """Küçük organ maskeleri için kesişim / min(alan) oranı."""
     reg_area = float(cv2.countNonZero(region_mask))
     tgt_area = float(cv2.countNonZero(target_mask))
     if reg_area <= 0.0 or tgt_area <= 0.0:
@@ -882,22 +1096,28 @@ def _label_region(
     person_overlap: float | None = None
     if person_mask is not None:
         person_overlap = _region_overlap_fraction(reg.mask, person_mask)
-        # Arka plandaki şüpheli alana ASLA organ/vücut etiketi verme!
         if person_overlap < _BG_PERSON_OVERLAP_MAX:
             return "Arka plan"
 
-    # Kilit 1: Kişi ön planında bulunma (segmentasyon varsa en az %40 örtüşme)
     in_person = (person_overlap is None) or (person_overlap >= _LOCK_OVERLAP_MIN)
     if not in_person:
         return "Şüpheli alan"
 
-    # Kilit 2: Hedef organ/vücut maskesiyle belirgin (>= %40) örtüşme
     if face is not None:
-        if _min_overlap_fraction(reg.mask, face.eyes) >= _LOCK_OVERLAP_MIN and _region_overlap_fraction(reg.mask, face.face_oval) >= _LOCK_OVERLAP_MIN:
+        if (
+            _min_overlap_fraction(reg.mask, face.eyes) >= _LOCK_OVERLAP_MIN
+            and _region_overlap_fraction(reg.mask, face.face_oval) >= _LOCK_OVERLAP_MIN
+        ):
             return "Göz çevresi"
-        if _min_overlap_fraction(reg.mask, face.lips) >= _LOCK_OVERLAP_MIN and _region_overlap_fraction(reg.mask, face.face_oval) >= _LOCK_OVERLAP_MIN:
+        if (
+            _min_overlap_fraction(reg.mask, face.lips) >= _LOCK_OVERLAP_MIN
+            and _region_overlap_fraction(reg.mask, face.face_oval) >= _LOCK_OVERLAP_MIN
+        ):
             return "Dudak bölgesi"
-        if _min_overlap_fraction(reg.mask, face.nose) >= _LOCK_OVERLAP_MIN and _region_overlap_fraction(reg.mask, face.face_oval) >= _LOCK_OVERLAP_MIN:
+        if (
+            _min_overlap_fraction(reg.mask, face.nose) >= _LOCK_OVERLAP_MIN
+            and _region_overlap_fraction(reg.mask, face.face_oval) >= _LOCK_OVERLAP_MIN
+        ):
             return "Burun bölgesi"
         if _region_overlap_fraction(reg.mask, face.face_oval) >= _LOCK_OVERLAP_MIN:
             return "Yüz hattı"
@@ -907,7 +1127,6 @@ def _label_region(
 
 
 def _hf_texture_energy(gray: np.ndarray, mask: np.ndarray) -> tuple[float, int]:
-    """Maskeli bölgede yüksek frekans doku enerjisini (Laplacian + medyan kalıntısı) ölç."""
     count = int(cv2.countNonZero(mask))
     if count < 25:
         return 0.0, count
@@ -920,7 +1139,7 @@ def _hf_texture_energy(gray: np.ndarray, mask: np.ndarray) -> tuple[float, int]:
     return 0.55 * lap_energy + 0.45 * res_energy, count
 
 
-def _check_face_and_skin(
+def _measure_face_signals(
     image_bgr: np.ndarray,
     image_hsv: np.ndarray,
     susp_map: np.ndarray,
@@ -928,15 +1147,14 @@ def _check_face_and_skin(
     labeled_regions: list[SuspiciousRegion],
     verdict_level: str,
     v3_maps=None,
-) -> list[ReportItem]:
-    findings: list[ReportItem] = []
+) -> set[str]:
+    """Yüz alt bölgelerindeki klasik kanıt anahtarlarını (eyes/nose/lips/skin) döndür."""
+    hits: set[str] = set()
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     total_pixels = float(image_bgr.shape[0] * image_bgr.shape[1])
     face_area_ratio = float(cv2.countNonZero(face.face_oval)) / max(1.0, total_pixels)
     face_vals_gray = gray[face.face_oval > 0]
     face_mean_lum = float(np.mean(face_vals_gray)) if face_vals_gray.size else 0.0
-
-    # Doğal etken koruması: küçük veya çok karanlık yüzde agresif cilt/göz uyarısı verme.
     natural_guard = (face_area_ratio < _MIN_FACE_AREA_FOR_CHECKS) or (face_mean_lum < _MIN_FACE_LUMINANCE)
 
     bg_median = float(np.median(susp_map))
@@ -950,34 +1168,17 @@ def _check_face_and_skin(
         if cm is not None and cm.shape == susp_map.shape:
             chroma_norm = _normalize(cm)
 
-    sub_specs = (
-        (
-            "eyes",
-            face.eyes,
-            "Göz çevresi",
-            "Göz ve Çevresi",
-            "Göz çevresinde çevresindeki ciltle uyuşmayan doku, keskinlik veya renk farkı görülüyor.",
-        ),
-        (
-            "nose",
-            face.nose,
-            "Burun bölgesi",
-            "Burun Bölgesi",
-            "Burun çevresinde yerel bir ışık, doku veya şekillendirme farkı hissediliyor.",
-        ),
-        (
-            "lips",
-            face.lips,
-            "Dudak bölgesi",
-            "Dudak Bölgesi",
-            "Dudak bölgesinde doğal olmayan renk yoğunluğu veya sınır farkı görülüyor.",
-        ),
+    face_skin_sat = (
+        float(np.median(sat_channel[face.skin > 0]))
+        if cv2.countNonZero(face.skin) >= 30
+        else float(np.median(sat_channel))
     )
 
-    face_flagged = False
-    face_skin_sat = float(np.median(sat_channel[face.skin > 0])) if cv2.countNonZero(face.skin) >= 30 else float(np.median(sat_channel))
-
-    for key, mask, rlabel, title, sentence in sub_specs:
+    for key, mask, rlabel in (
+        ("eyes", face.eyes, "Göz çevresi"),
+        ("nose", face.nose, "Burun bölgesi"),
+        ("lips", face.lips, "Dudak bölgesi"),
+    ):
         if cv2.countNonZero(mask) < 25:
             continue
         vals = susp_map[mask > 0]
@@ -985,16 +1186,9 @@ def _check_face_and_skin(
         reg_p95 = float(np.percentile(vals, 95))
         reg_sat = float(np.percentile(sat_channel[mask > 0], 90))
 
-        # Sadece çift kilitli etiket veya güçlü ve kanıtlı yoğunlaşma varsa uyar.
-        susp_hit = (
-            verdict_level != "low"
-            and (
-                rlabel in region_labels
-                or (reg_mean >= bg_median + 0.18 and reg_p95 >= max(0.60, p92))
-            )
+        susp_hit = verdict_level != "low" and (
+            rlabel in region_labels or (reg_mean >= bg_median + 0.18 and reg_p95 >= max(0.60, p92))
         )
-
-        # V3 kromatik renk değişim sinyali (yalnızca göz ve dudakta, yüksek eşikle)
         chroma_hit = False
         if chroma_norm is not None and not natural_guard and verdict_level == "high" and key in ("eyes", "lips"):
             c_med = float(np.median(chroma_norm))
@@ -1009,113 +1203,53 @@ def _check_face_and_skin(
                 color_hit = reg_sat > max(0.88, face_skin_sat + 0.54)
 
         if susp_hit or color_hit or chroma_hit:
-            findings.append(ReportItem(title=title, status="warning", summary=sentence))
-            face_flagged = True
+            hits.add(key)
 
-    if not face_flagged and "Yüz hattı" in region_labels and verdict_level != "low":
-        findings.append(
-            ReportItem(
-                title="Yüz Hattı",
-                status="warning",
-                summary="Yüz çevresinde arka plan veya cilt dokusuyla uyuşmayan yerel bir fark var.",
-            )
-        )
-        face_flagged = True
-
-    if not face_flagged:
-        findings.append(
-            ReportItem(
-                title="Yüz ve Detaylar",
-                status="clean",
-                summary="Yüzdeki göz, burun ve dudak çevresi doğal doku ve ışık bütünlüğüyle uyumlu görünüyor.",
-            )
-        )
-
-    # Cilt yumuşatma / güzellik filtresi kontrolü (doğal etken koruması aktif)
     if not natural_guard:
         skin_hf, skin_count = _hf_texture_energy(gray, face.skin)
         eye_hf, eye_count = _hf_texture_energy(gray, face.eye_ref)
         if skin_count >= 80 and eye_count >= 45 and eye_hf >= 4.2:
             ratio = skin_hf / (eye_hf + 1e-6)
             if ratio < 0.19 and skin_hf < 2.0:
-                findings.append(
-                    ReportItem(
-                        title="Cilt Dokusu ve Filtre",
-                        status="warning",
-                        summary="Yüz cildinde belirgin yumuşatma veya filtre izi görülüyor.",
-                    )
-                )
+                hits.add("skin")
             elif ratio < 0.27 and skin_hf < 2.6:
-                findings.append(
-                    ReportItem(
-                        title="Cilt Dokusu ve Filtre",
-                        status="info",
-                        summary="Yüz cildinde hafif bir yumuşatma veya pürüzsüzleştirme etkisi olabilir.",
-                    )
-                )
-            else:
-                findings.append(
-                    ReportItem(
-                        title="Cilt Dokusu ve Filtre",
-                        status="clean",
-                        summary="Yüz cildindeki doğal doku korunmuş görünüyor, aşırı yumuşatma izi yok.",
-                    )
-                )
+                hits.add("skin_mild")
 
-    return findings
+    return hits
 
 
-def _check_waist(
+def _measure_waist_signal(
     image_bgr: np.ndarray,
     susp_map: np.ndarray,
     pose: _PoseInfo,
     labeled_regions: list[SuspiciousRegion],
     verdict_level: str,
-) -> ReportItem:
-    bg_median = float(np.median(susp_map))
+) -> bool:
+    if verdict_level == "low":
+        return False
+    if any(r.label == "Bel çevresi" for r in labeled_regions):
+        return True
     waist_vals = susp_map[pose.waist_mask > 0]
     if waist_vals.size == 0:
-        return ReportItem(
-            title="Bel ve Vücut Hattı",
-            status="clean",
-            summary="Omuz, bel ve kalça hattında belirgin bir şekillendirme izi görülmedi.",
-        )
-
+        return False
+    bg_median = float(np.median(susp_map))
     waist_mean = float(np.mean(waist_vals))
     waist_p90 = float(np.percentile(waist_vals, 90))
-
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 1.0), 60, 160)
     left_edge = float(np.mean(edges[pose.torso_left_strip > 0] > 0)) if cv2.countNonZero(pose.torso_left_strip) else 0.0
     right_edge = float(np.mean(edges[pose.torso_right_strip > 0] > 0)) if cv2.countNonZero(pose.torso_right_strip) else 0.0
     edge_asym = abs(left_edge - right_edge)
-
-    has_waist_label = any(r.label == "Bel çevresi" for r in labeled_regions)
     susp_elevated = (waist_p90 - bg_median) >= 0.42 and waist_mean >= bg_median + 0.24
-
-    if verdict_level != "low" and (
-        has_waist_label
-        or (verdict_level == "high" and susp_elevated and edge_asym >= 0.045)
-    ):
-        return ReportItem(
-            title="Bel ve Vücut Hattı",
-            status="warning",
-            summary="Bel çevresinde yerel düzenleme veya şekillendirme şüphesi var.",
-        )
-    return ReportItem(
-        title="Bel ve Vücut Hattı",
-        status="clean",
-        summary="Omuz, bel ve kalça hattında belirgin bir şekillendirme izi görülmedi.",
-    )
+    return verdict_level == "high" and susp_elevated and edge_asym >= 0.045
 
 
-def _check_global_color(
+def _measure_global_color(
     image_bgr: np.ndarray,
     image_hsv: np.ndarray,
     scene_type: str,
-    verdict_level: str,
-) -> ReportItem:
-    """Genel renk tonu, doygunluk ve parlaklık aşırılıklarını kontrol et (halka çizdirmez)."""
+) -> str:
+    """Genel renk ve kontrast durumunu döndür: 'strong' | 'mild' | 'natural'."""
     sat = image_hsv[:, :, 1].astype(np.float32) / 255.0
     val = image_hsv[:, :, 2].astype(np.float32) / 255.0
 
@@ -1144,116 +1278,689 @@ def _check_global_color(
         )
 
     if strong_color:
-        status = "warning" if verdict_level == "high" else "info"
-        return ReportItem(
-            title="Renk Tonu ve Filtre",
-            status=status,
-            summary="Fotoğrafın renk tonu veya doygunluğuyla oynanmış olabilir.",
-        )
+        return "strong"
     if (sat_mean > 0.44 and sat_p90 > 0.76) or lum_std > 0.30:
-        return ReportItem(
-            title="Renk Tonu ve Filtre",
-            status="info",
-            summary="Renkler canlı ve belirgin; çekim ayarı veya hafif bir renk düzenlemesi yapılmış olabilir.",
-        )
-    return ReportItem(
-        title="Renk Tonu ve Filtre",
-        status="clean",
-        summary="Renk doygunluğu ve ışık dengesi doğal sınırlar içinde görünüyor.",
-    )
+        return "mild"
+    return "natural"
 
 
-def _check_grid_consistency(v3_maps, verdict_level: str) -> ReportItem | None:
-    """V3 8x8 blok ızgarası kayması sinyali (sıfır teknik jargon)."""
+def _has_grid_shift(v3_maps, verdict_level: str) -> bool:
     if v3_maps is None or verdict_level == "low":
-        return None
+        return False
     bag_map = getattr(v3_maps, "bag_map", None)
     if bag_map is None or bag_map.size == 0:
-        return None
+        return False
     try:
         arr = np.asarray(bag_map, dtype=np.float32)
         p95 = float(np.percentile(arr, 95))
         med = float(np.median(arr))
         std = float(np.std(arr))
-        if std > 0.0 and (p95 - med) >= max(0.35, 2.5 * std):
-            return ReportItem(
-                title="Kayıt Düzeni Kontrolü",
-                status="warning" if verdict_level == "high" else "info",
-                summary="Fotoğrafın bazı bölümlerinde diğer kısımlarla hizalanmayan kayıt izleri fark edildi.",
-            )
+        return std > 0.0 and (p95 - med) >= max(0.35, 2.5 * std)
     except Exception:
-        return None
-    return None
+        return False
 
 
-def _check_copy_or_splice(
-    features: Mapping[str, float],
-    verdict_level: str,
-    is_localized: bool,
-    has_clustered_copy: bool,
-    labeled_regions: list[SuspiciousRegion],
-    face: _FaceMasks | None = None,
-) -> ReportItem:
-    orb_inliers = int(round(float(features.get("orb_inlier_count", 0.0) or 0.0)))
-    sift_inliers = int(round(float(features.get("sift_inlier_count", 0.0) or 0.0)))
-    # Yüz algılandıysa yalnızca bilateral simetriden arındırılmış kümeli eşleşmelere güven.
-    if face is not None:
-        has_copy_move = has_clustered_copy
+def _pick(seed: int, options: tuple[str, ...]) -> str:
+    return options[abs(seed) % len(options)]
+
+
+def _image_variant_seed(image_bgr: np.ndarray, risk_percent: int) -> int:
+    """Deterministik, görüntü içeriğine göre değişen sade cümle varyasyon seçicisi."""
+    h, w = image_bgr.shape[:2]
+    mean_luma = int(round(float(np.mean(image_bgr[:: max(1, h // 16), :: max(1, w // 16)]))))
+    return h * 7 + w * 13 + mean_luma * 3 + risk_percent
+
+
+def _build_ai_report(
+    ai: _ParsedAiExpert,
+    scene_type: str,
+    jpeg_plus_alert: bool,
+    seed: int,
+) -> tuple[str, str, tuple[ReportItem, ...]]:
+    pct = int(round(ai.p_ai * 100.0))
+    title = "Yapay Zekâ Üretimi Görünüyor"
+    if ai.p_ai >= 0.85:
+        summary = _pick(
+            seed,
+            (
+                f"Görselin tamamında çok güçlü sentetik üretim örüntüleri tespit edildi (%{pct}); gerçek kamera çekimi gibi görünmüyor.",
+                f"Bu görsel büyük olasılıkla yapay zekâ tarafından sıfırdan üretilmiş (%{pct}). Doğal fotoğraf izleri yerine sentetik doku baskın.",
+            ),
+        )
+        synth_card = ReportItem(
+            title="Sentetik Üretim İzleri",
+            status="warning",
+            summary=f"Genel doku ve geçişler güçlü biçimde yapay zekâ üretimini işaret ediyor (güven: %{pct}).",
+        )
     else:
-        has_copy_move = has_clustered_copy or (orb_inliers >= 4) or (sift_inliers >= 4)
+        summary = _pick(
+            seed,
+            (
+                f"Görselde belirgin yapay zekâ üretim izleri bulundu (%{pct}). Gerçek bir fotoğraf yerine üretilmiş bir sahne olabilir.",
+                f"Analiz bu görselin sentetik olarak üretilmiş olabileceğini gösteriyor (%{pct}); ışık ve doku yapısı kameradan farklı.",
+            ),
+        )
+        synth_card = ReportItem(
+            title="Sentetik Üretim İzleri",
+            status="warning",
+            summary=f"Görselin genelinde üretilmiş içeriklere özgü pürüzsüzlük ve ışık kalıpları hissedildi (%{pct}).",
+        )
 
-    if has_copy_move and verdict_level != "low":
-        return ReportItem(
-            title="Tekrarlanan Alan Kontrolü",
-            status="warning",
-            summary="Fotoğrafın farklı bir bölümünden kopyalanıp yapıştırılmış gibi görünen benzer alanlar tespit edildi.",
-        )
-    if has_copy_move:
-        return ReportItem(
-            title="Tekrarlanan Alan Kontrolü",
-            status="info",
-            summary="Fotoğrafta doğal desen veya arka plan kaynaklı birbirine benzeyen noktalar görüldü.",
-        )
-    if is_localized:
-        if labeled_regions and all(r.label == "Arka plan" for r in labeled_regions):
-            return ReportItem(
-                title="Arka Plan Tutarlılığı",
-                status="warning",
-                summary="Kişiden çok arka plan bölümünde çevresiyle uyuşmayan bir doku veya kayıt farkı tespit edildi.",
-            )
-        return ReportItem(
-            title="Bölgesel Tutarlılık",
-            status="warning",
-            summary="Fotoğrafın işaretlenen bölümünde çevresiyle uyuşmayan doku veya kayıt farkı tespit edildi.",
-        )
-    if verdict_level != "low":
-        return ReportItem(
-            title="Bölgesel Tutarlılık",
-            status="info",
-            summary="Tek bir ekleme noktası yerine fotoğrafın geneline yayılan bir değişim fark edildi.",
-        )
-    return ReportItem(
-        title="Bölgesel Tutarlılık",
-        status="clean",
-        summary="Fotoğraf genelinde sonradan eklenmiş veya kopyalanmış şüpheli bir alan görülmedi.",
+    cam_summaries = {
+        "portrait": "Yüz dokusunda gözenek, saç kenarı ve göz yansıması gibi doğal kamera detayları alışılmıştan farklı davranıyor.",
+        "full_body": "Duruş, kıyafet kıvrımları ve eller çevresinde gerçek kamera çekimlerinden ayrılan sentetik geçişler dikkat çekiyor.",
+        "nature": "Bitki örtüsü, uzak detaylar ve gökyüzü geçişleri doğal objektif yapısından farklı bir düzen gösteriyor.",
+        "general": "Görüntü genelinde doğal lens greninden ve optik ışık dağılımından ayrışan üretilmiş doku özellikleri var.",
+    }
+    camera_card = ReportItem(
+        title="Kamera Doğallığı",
+        status="warning",
+        summary=cam_summaries.get(scene_type, cam_summaries["general"]),
     )
 
+    if jpeg_plus_alert:
+        integrity_summary = (
+            "Görsel bütünsel olarak sentetik göründüğü için yüz veya vücut üzerinde rötuş halkası çizilmedi; "
+            "tekrarlanan dokular da üretim kaynaklı olabilir."
+        )
+    else:
+        integrity_summary = (
+            "Bu görsel yerel bir rötuştan çok baştan sona üretilmiş göründüğü için "
+            "göz, burun veya bel gibi alanlarda tekil halka gösterilmedi."
+        )
+    integrity_card = ReportItem(
+        title="Sahne Bütünlüğü",
+        status="info",
+        summary=integrity_summary,
+    )
 
-def _build_verdict_summary(verdict_level: str, is_localized: bool, labeled_regions: list[SuspiciousRegion]) -> str:
-    if verdict_level == "low":
-        return "Fotoğrafın genel dokusu ve renk yapısı tutarlı görünüyor; belirgin bir düzenleme izine rastlanmadı."
-    only_bg = bool(labeled_regions) and all(r.label == "Arka plan" for r in labeled_regions)
-    if verdict_level == "medium":
-        if is_localized and only_bg:
-            return "Fotoğrafın arka plan bölümünde dikkat çeken bir fark var; yakından incelemeniz önerilir."
+    return title, summary, (synth_card, camera_card, integrity_card)
+
+
+def _format_edit_turkish(keys: list[str]) -> str:
+    names = [_EDIT_KEY_TO_LABEL[k].lower() for k in keys if k in _EDIT_KEY_TO_LABEL]
+    if not names:
+        return ""
+    if len(names) == 1:
+        return names[0]
+    if len(names) == 2:
+        return f"{names[0]} ve {names[1]}"
+    return ", ".join(names[:-1]) + f" ve {names[-1]}"
+
+
+def _build_dynamic_human_report(
+    *,
+    diagnosis_kind: str,
+    verdict_level: str,
+    scene_type: str,
+    risk_percent: int,
+    is_localized: bool,
+    regions: list[SuspiciousRegion],
+    color_state: str,
+    grid_shift: bool,
+    has_copy_move: bool,
+    jpeg_plus_alert: bool,
+    face_hits: set[str],
+    waist_hit: bool,
+    ai: _ParsedAiExpert,
+    reg: _ParsedRegionExpert,
+    seed: int,
+) -> tuple[str, str, tuple[ReportItem, ...]]:
+    """Her teşhis türü için özgün, tekrar etmeyen ve sıfır jargonlu Türkçe rapor üret."""
+    is_high = verdict_level == "high"
+    findings: list[ReportItem] = []
+
+    secondary_edits = [
+        k for k, p in reg.top_edits
+        if p >= _REGION_DETECT_MIN and _EDIT_KEY_TO_DIAGNOSIS.get(k) != diagnosis_kind
+    ]
+
+    if diagnosis_kind == "copy_move":
+        title = "Kopyalama İzi Tespit Edildi" if is_high else "Tekrarlanan Alan Şüphesi"
+        if jpeg_plus_alert:
+            summary = _pick(
+                seed,
+                (
+                    "Fotoğraf içinde bir bölümden alınıp başka bir yere yapıştırılmış gibi eşleşen alanlar tespit edildi.",
+                    "Aynı görselin farklı noktalarında birebir benzerlik taşıyan kopyalanmış bölge eşleşmesi yakalandı.",
+                ),
+            )
+        else:
+            summary = "Görselin farklı bölgelerinde birbirini tekrar eden ve yapıştırma şüphesi taşıyan noktalar bulundu."
+        findings.append(
+            ReportItem(
+                title="Kopyalanan Alan Eşleşmesi",
+                status="warning",
+                summary="Fotoğrafın bir kesitinden çoğaltılmış izlenimi veren benzer doku kümeleri belirlendi; ısı haritası sekmesinden karşılaştırabilirsiniz.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Yerleşim ve Kenar Uyumu",
+                status="warning" if is_high else "info",
+                summary="Eşleşen alanların çevresiyle ışık ve kenar geçişlerini yakından incelemeniz faydalı olacaktır.",
+            )
+        )
+        if secondary_edits:
+            findings.append(
+                ReportItem(
+                    title="Ek Bölgesel Gözlem",
+                    status="info",
+                    summary=f"Kopyalama eşleşmesine ek olarak {_format_edit_turkish(secondary_edits[:2])} kısmında da farklılık hissedildi.",
+                )
+            )
+
+    elif diagnosis_kind == "eyes_retouch":
+        title = "Göz Bölgesinde Düzenleme İzi" if is_high else "Göz Çevresi İncelenmeli"
+        summary = _pick(
+            seed,
+            (
+                "Göz ve iris çevresinde çevredeki doğal cilt dokusuyla uyuşmayan yerel bir müdahale fark edildi.",
+                "Diğer yüz hatlarına kıyasla göz çevresinde belirgin bir renk, keskinlik veya şekil farkı öne çıkıyor.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Göz Çevresi Bulgusu",
+                status="warning",
+                summary="Göz bebeği, renk tonu veya göz kenarı dokusunda doğal çekimden ayrışan yerel izler tespit edildi.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Çevre Cilt Uyumu",
+                status="info" if not is_high else "warning",
+                summary="Göz altı ve şakaklarla göz çevresindeki netlik geçişi arasında küçük bir doku farkı okunuyor.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Diğer Yüz Özellikleri",
+                status="clean" if not (face_hits & {"nose", "lips"}) else "info",
+                summary=(
+                    "Burun ve dudak hattında göz çevresindeki kadar belirgin bir müdahale izi görülmedi."
+                    if not (face_hits & {"nose", "lips"})
+                    else "Göz çevresine ek olarak yüzün alt kısmında da hafif bir ton veya doku farkı olabilir."
+                ),
+            )
+        )
+
+    elif diagnosis_kind == "nose_reshape":
+        title = "Burun Hattında Oynama İzi" if is_high else "Burun Bölgesi İncelenmeli"
+        summary = _pick(
+            seed,
+            (
+                "Burun çevresinde şekillendirme veya yerel inceltme izini düşündüren bir doku ve çizgi farkı bulundu.",
+                "Yüzün orta ekseninde burun kanatları ve köprüsü boyunca olağandışı bir ışık-geometri geçişi hissedildi.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Burun Hattı ve Oran",
+                status="warning",
+                summary="Burun kenarlarında hafif eğilme veya yanak dokusuyla çelişen yerel müdahale izleri öne çıkıyor.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Işık ve Gölge Geçişi",
+                status="warning" if is_high else "info",
+                summary="Burun çevresindeki gölgeler yüzün geri kalanındaki ışık yönüyle tam örtüşmüyor olabilir.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Yüz Bütünlüğü",
+                status="clean" if "eyes" not in face_hits and "lips" not in face_hits else "info",
+                summary=(
+                    "Bulgular özellikle burun çevresinde toplanıyor; göz ve dudaklarda ek bir sorun öne çıkmadı."
+                    if "eyes" not in face_hits and "lips" not in face_hits
+                    else "Burun dışındaki yüz bölgelerini de büyütme aracıyla birlikte kontrol etmek yararlı olur."
+                ),
+            )
+        )
+
+    elif diagnosis_kind == "lips_edit":
+        title = "Dudak Bölgesinde Düzenleme İzi" if is_high else "Dudak Bölgesi İncelenmeli"
+        summary = _pick(
+            seed,
+            (
+                "Dudak konturu veya renk yoğunluğunda çevresindeki ciltle uyuşmayan yerel bir düzenleme belirtisi var.",
+                "Ağız ve dudak çevresinde dolgunlaştırma ya da yerel renklendirme izlenimi veren farklar öne çıkıyor.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Dudak Rengi ve Sınır",
+                status="warning",
+                summary="Dudak kenarlarında alışılmıştan keskin bir sınır veya belirgin bir ton yoğunluğu fark edildi.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Yüzle Ton Uyumu",
+                status="warning" if is_high else "info",
+                summary="Dudak dokusunun canlılığı çene ve yanak bölgesindeki doğal ışık dağılımından kısmen ayrışıyor.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Genel Yüz Görünümü",
+                status="clean" if not (face_hits & {"eyes", "nose"}) else "info",
+                summary=(
+                    "İşaretli fark ağırlıklı olarak dudak çevresiyle sınırlı görünüyor."
+                    if not (face_hits & {"eyes", "nose"})
+                    else "Dudak dışındaki yakın yüz detaylarında da ufak bir uyum farkı hissedilebilir."
+                ),
+            )
+        )
+
+    elif diagnosis_kind == "skin_filter":
+        title = "Cilt Filtresi veya Yumuşatma İzi" if is_high else "Cilt Dokusu İncelenmeli"
+        summary = _pick(
+            seed,
+            (
+                "Yüz cildinde doğal gözenekleri azaltan yumuşatma veya güzelleştirme filtresi izi tespit edildi.",
+                "Yanak ve alın dokusu, göz ve saç gibi keskin alanlara kıyasla belirgin biçimde daha pürüzsüz görünüyor.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Cilt Yumuşatma Etkisi",
+                status="warning",
+                summary="Cilt yüzeyinde bölgesel pürüzsüzleştirme ya da leke giderme uygulandığına işaret eden doku kaybı var.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Doğal Gözenek Dengesi",
+                status="warning" if is_high else "info",
+                summary="Yüzün yumuşatılan kısımları ile keskinliğini koruyan detaylar arasındaki geçiş doğal çekimden ayrışıyor.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Genel Işık ve Renk",
+                status="info" if color_state != "natural" else "clean",
+                summary=(
+                    "Cilt yumuşatmasına canlı renk veya filtre ayarı da eşlik ediyor olabilir."
+                    if color_state != "natural"
+                    else "Işık ve renk dengesi büyük ölçüde doğal; belirgin değişim cilt dokusunda yoğunlaşıyor."
+                ),
+            )
+        )
+
+    elif diagnosis_kind == "waist_reshape":
+        title = "Bel Hattında Şekillendirme İzi" if is_high else "Bel Çevresi İncelenmeli"
+        summary = _pick(
+            seed,
+            (
+                "Bel ve gövde yan çizgilerinde inceltme veya yerel esnetme izini düşündüren bozulmalar görüldü.",
+                "Vücut konturuyla hemen arkasındaki çizgiler arasında şekillendirme kaynaklı uyumsuzluk dikkat çekiyor.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Bel Çevresi Şekillendirme",
+                status="warning",
+                summary="Omuz ve kalça arasındaki geçişte doku gerilmesi veya yerel düzeltme izi öne çıkıyor.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Arka Plan Çizgileri",
+                status="warning" if is_high else "info",
+                summary="Bel hizasının hemen dışındaki duvar, mobilya veya zemin hatlarını dikkatle incelemeniz önerilir.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Vücut Duruşu Uyumu",
+                status="info",
+                summary="Diğer vücut bölgeleri görece olağan görünürken farklılık gövde yan hattında toplanıyor.",
+            )
+        )
+
+    elif diagnosis_kind == "background_splice":
+        title = "Arka Planda Değişim İzi" if is_high else "Arka Plan İncelenmeli"
+        summary = _pick(
+            seed,
+            (
+                "Ön plandaki kişiden çok arka plan bölümünde değiştirme, bulanıklaştırma veya ekleme izi fark edildi.",
+                "Kişi silueti ile çevresindeki ortam arasında ışık ve netlik açısından ayrışan bir arka plan farkı var.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Arka Plan Değişimi",
+                status="warning",
+                summary="Kişinin dışındaki alanın dokusu ve keskinliği gerçek çekim ortamıyla tam uyuşmuyor olabilir.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Kişi ve Kenar Geçişi",
+                status="warning" if is_high else "info",
+                summary="Omuz, saç ve kıyafet sınırlarında doğal derinlikten farklı keskin veya yapay geçişler görülebilir.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Ortam Işığı Uyumu",
+                status="info",
+                summary="Ön plan ile arka planın renk sıcaklığı ve aydınlatma yönünü karşılaştırmanız yararlı olur.",
+            )
+        )
+
+    elif diagnosis_kind == "color_grading":
+        title = "Belirgin Renk ve Filtre Etkisi"
+        summary = _pick(
+            seed,
+            (
+                "Tek bir bölgede kesme ya da yapıştırma yerine fotoğrafın geneline uygulanan güçlü bir renk düzenlemesi hissedildi.",
+                "Görselin bütününde doğal çekimi aşan doygunluk ve kontrast müdahalesi öne çıkıyor.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Genel Renk ve Ton Ayarı",
+                status="warning" if is_high else "info",
+                summary="Fotoğrafın renk canlılığı ve ton dengesi belirgin bir filtre veya düzenleme işleminden geçmiş gibi görünüyor.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Işık ve Kontrast Dengesi",
+                status="info",
+                summary="Açık ve koyu alanlar arasındaki farklar kamera varsayılanından daha sert ayarlanmış olabilir.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Yapısal Müdahale Kontrolü",
+                status="clean",
+                summary="Renk etkisi dışında net bir nesne ekleme, çıkarma veya kopyalama odağına rastlanmadı.",
+            )
+        )
+
+    elif diagnosis_kind == "splice_or_retouch":
         if is_localized:
-            return "Fotoğrafın işaretlenen bölümünde dikkat çeken bir fark var; yakından incelemeniz önerilir."
-        return "Fotoğrafın genelinde hafif bir kayıt veya renk değişimi hissediliyor; yakından incelemeniz önerilir."
-    if is_localized and only_bg:
-        return "Fotoğrafın arka plan alanında çevresiyle uyuşmayan belirgin düzenleme izleri tespit edildi."
-    if is_localized:
-        return "İşaretlenen alanda çevresiyle uyuşmayan belirgin düzenleme izleri tespit edildi."
-    return "Fotoğraf genelinde güçlü düzenleme veya yeniden kaydetme izleri tespit edildi."
+            title = "Düzenleme İzleri Tespit Edildi" if is_high else "Belirli Bir Alan İncelenmeli"
+            summary = _pick(
+                seed,
+                (
+                    "İşaretlenen alanda fotoğrafın geri kalanıyla uyuşmayan belirgin bir doku veya kayıt farkı görüldü.",
+                    "Görselin belirli bir bölümünde ekleme ya da yerel rötuş izini düşündüren tutarsızlık yakalandı.",
+                ),
+            )
+            findings.append(
+                ReportItem(
+                    title="Yerel Düzenleme İzleri",
+                    status="warning",
+                    summary="Çember içine alınan bölgenin dokusu ve kayıt yapısı çevresindeki alanlardan belirgin biçimde ayrılıyor.",
+                )
+            )
+            findings.append(
+                ReportItem(
+                    title="Doku ve Geçiş Kontrolü",
+                    status="warning" if is_high else "info",
+                    summary="Büyüteçle işaretli alanın sınırlarını gezinerek ışık ve keskinlik değişimini doğrulayabilirsiniz.",
+                )
+            )
+        else:
+            title = "Genel Kayıt Farkı Tespit Edildi" if is_high else "İncelenmesi Önerilir"
+            summary = _pick(
+                seed,
+                (
+                    "Tek bir küçük noktadan çok fotoğrafın geneline yayılan bir düzenleme veya yeniden kaydetme izi algılandı.",
+                    "Görsel genelinde alışılmış kamera kaydından farklılaşan doku ve sıkıştırma örüntüleri mevcut.",
+                ),
+            )
+            findings.append(
+                ReportItem(
+                    title="Genel Kayıt Farkı",
+                    status="warning" if is_high else "info",
+                    summary="Görselin tamamında sonradan işlenme veya farklı kaynaklarla birleştirilme belirtileri hissediliyor.",
+                )
+            )
+            findings.append(
+                ReportItem(
+                    title="Doku ve Geçiş Kontrolü",
+                    status="info",
+                    summary="Net bir tekil odak ayrışmadığı için fotoğrafın genel ışık, kenar ve gölge tutarlılığını kontrol etmeniz önerilir.",
+                )
+            )
+        if grid_shift:
+            findings.append(
+                ReportItem(
+                    title="Kayıt Düzeni Uyumu",
+                    status="warning" if is_high else "info",
+                    summary="Görselin bazı bölümlerinde diğer kısımlarla aynı hizaya oturmayan kayıt katmanları fark edildi.",
+                )
+            )
+
+    elif diagnosis_kind == "clean_portrait":
+        title = _pick(seed, ("Oynama İzi Görülmedi", "Portre Doğal Görünüyor", "Belirgin Müdahale Yok"))
+        summary = _pick(
+            seed,
+            (
+                "Yüzdeki doku, gölgeler ve cilt geçişleri doğal bir fotoğraf bütünlüğü sergiliyor.",
+                "Göz, burun, dudak ve cilt hattında kayda değer bir rötuş veya değiştirme izine rastlanmadı.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Yüz Doğallığı",
+                status="clean",
+                summary="Yüz hatları ve mimik çevresi doğal bir kamera çekimiyle uyumlu görünüyor.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Cilt ve Göz Dengesi",
+                status="clean",
+                summary="Cilt dokusu aşırı yumuşatılmamış; göz ve dudak tonları çevresiyle dengeli.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Ortam Uyumu",
+                status="info" if color_state != "natural" else "clean",
+                summary=(
+                    "Renkler canlı görünüyor; bunun dışında kişi ile arka plan uyumu doğal."
+                    if color_state != "natural"
+                    else "Ön plandaki kişi ile arka planın ışık ve keskinlik geçişleri tutarlı."
+                ),
+            )
+        )
+
+    elif diagnosis_kind == "clean_full_body":
+        title = _pick(seed, ("Oynama İzi Görülmedi", "Görsel Doğal Görünüyor", "Belirgin Müdahale Yok"))
+        summary = _pick(
+            seed,
+            (
+                "Vücut oranları, kıyafet hatları ve arka plan çizgileri uyumlu; belirgin bir inceltme ya da ekleme izi yok.",
+                "Boydan görünümde hem kişi konturu hem çevre dokusu doğal bir çekim karakteri taşıyor.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Vücut Oranı ve Hatlar",
+                status="clean",
+                summary="Omuz, bel ve kalça çevresinde şekillendirme veya çekme kaynaklı bir bozulma görülmedi.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Kişi ve Arka Plan Uyumu",
+                status="clean",
+                summary="Kişi sınırları ve arkasındaki nesneler tutarlı bir derinlik ve çizgi düzeni içinde.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Işık Doğallığı",
+                status="info" if color_state != "natural" else "clean",
+                summary=(
+                    "Genel renk tonu belirgin biçimde canlı; bunun dışında çekim ışığı dengeli."
+                    if color_state != "natural"
+                    else "Gövde ve ortam üzerindeki aydınlatma ile renk dengesi doğal sınırlar içinde."
+                ),
+            )
+        )
+
+    elif diagnosis_kind == "clean_nature":
+        title = _pick(seed, ("Oynama İzi Görülmedi", "Doğa Sahnesi Doğal", "Belirgin Müdahale Yok"))
+        summary = _pick(
+            seed,
+            (
+                "Doğal doku, ışık geçişleri ve açık hava renkleri tutarlı; ekleme veya kopyalama izine rastlanmadı.",
+                "Manzara detayları ve gökyüzü geçişleri orijinal bir açık hava çekimiyle uyumlu görünüyor.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Doğal Doku ve Detay",
+                status="clean",
+                summary="Ağaç, zemin ve uzak alan detaylarında yapay keskinlik kopuşu görülmedi.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Gökyüzü ve Işık Geçişi",
+                status="info" if color_state != "natural" else "clean",
+                summary=(
+                    "Açık hava renkleri oldukça canlı; hafif bir çekim veya renk ayarı yapılmış olabilir."
+                    if color_state != "natural"
+                    else "Güneş ışığı, gölgeler ve ufuk geçişleri doğal bir dağılım gösteriyor."
+                ),
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Tekrarlanan Desen Kontrolü",
+                status="clean" if not has_copy_move else "info",
+                summary=(
+                    "Bitki örtüsü veya bulutlar arasında yapıştırılmış kopya alan bulgusu saptanmadı."
+                    if not has_copy_move
+                    else "Doğal tekrar eden dokulardan kaynaklı küçük benzerlikler gözlendi; müdahale kanıtı oluşmadı."
+                ),
+            )
+        )
+
+    else:  # clean_general
+        title = _pick(seed, ("Oynama İzi Görülmedi", "Belirgin Müdahale Yok", "Görsel Tutarlı Görünüyor"))
+        summary = _pick(
+            seed,
+            (
+                "Fotoğrafın genel dokusu, kenar keskinliği ve renk dengesi tutarlı; şüpheli bir müdahale izi görülmedi.",
+                "İncelenen görselde kopyalama, ekleme veya belirgin bir yerel düzenleme sinyaline rastlanmadı.",
+            ),
+        )
+        findings.append(
+            ReportItem(
+                title="Genel Görsel Bütünlük",
+                status="clean",
+                summary="Görüntüdeki nesneler ve yüzey dokuları birbiriyle uyumlu bir kayıt yapısı gösteriyor.",
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Işık ve Ton Dengesi",
+                status="info" if color_state != "natural" else "clean",
+                summary=(
+                    "Renkler dikkat çekici derecede canlı; genel bir ton düzenlemesi yapılmış olabilir."
+                    if color_state != "natural"
+                    else "Parlaklık ve renk dağılımı olağan kamera çekimi aralığında."
+                ),
+            )
+        )
+        findings.append(
+            ReportItem(
+                title="Kopyalama Taraması",
+                status="clean" if not has_copy_move else "info",
+                summary=(
+                    "Görsel içinde başka bir alandan çoğaltılmış parça eşleşmesi bulunmadı."
+                    if not has_copy_move
+                    else "Doğal tekrar eden yüzeyler nedeniyle zararsız benzer noktalar görüldü."
+                ),
+            )
+        )
+
+    # İkincil öğrenilmiş bölge bulgusu varsa (özellikle yüz/vücut teşhislerinde) ekle
+    if (
+        diagnosis_kind not in ("copy_move", "clean_portrait", "clean_full_body", "clean_nature", "clean_general")
+        and secondary_edits
+        and verdict_level != "low"
+    ):
+        findings.append(
+            ReportItem(
+                title="Eşlik Eden Alanlar",
+                status="info",
+                summary=f"Ana bulgunun yanında {_format_edit_turkish(secondary_edits[:2])} bölümünde de hafif değişiklik izi saptandı.",
+            )
+        )
+
+    # Sınırda yapay zekâ sinyali varsa (tam AI eşiğinin altında ama kayda değer) kullanıcıyı bilgilendir
+    ai_borderline_cut = max(0.38, ai.ai_threshold - 0.18)
+    if ai.available and ai_borderline_cut <= ai.p_ai < ai.ai_threshold:
+        ai_pct = int(round(ai.p_ai * 100.0))
+        findings.append(
+            ReportItem(
+                title="Yapay Zekâ Ön Kontrolü",
+                status="info",
+                summary=f"Tam sentetik üretim kararı oluşmadı; ancak sınırda kalan bir yapay görünüm izi (%{ai_pct}) kaydedildi.",
+            )
+        )
+
+    # İstemeden de olsa en fazla 4 sade kart kalsın
+    return title, summary, tuple(findings[:4])
+
+
+def _choose_diagnosis_kind(
+    *,
+    verdict_level: str,
+    scene_type: str,
+    jpeg_plus_alert: bool,
+    has_clustered_copy: bool,
+    region_winner: str | None,
+    regions: list[SuspiciousRegion],
+    face_hits: set[str],
+    waist_hit: bool,
+    color_state: str,
+    is_localized: bool,
+) -> str:
+    if verdict_level == "ai":
+        return "ai_generated"
+    if jpeg_plus_alert or has_clustered_copy:
+        return "copy_move"
+    if region_winner is not None and region_winner in _EDIT_KEY_TO_DIAGNOSIS:
+        return _EDIT_KEY_TO_DIAGNOSIS[region_winner]
+
+    if verdict_level != "low":
+        labels = [r.label for r in regions]
+        for lbl in labels:
+            if lbl in _LABEL_TO_DIAGNOSIS:
+                return _LABEL_TO_DIAGNOSIS[lbl]
+        if "eyes" in face_hits:
+            return "eyes_retouch"
+        if "nose" in face_hits:
+            return "nose_reshape"
+        if "lips" in face_hits:
+            return "lips_edit"
+        if "skin" in face_hits:
+            return "skin_filter"
+        if waist_hit:
+            return "waist_reshape"
+        if color_state == "strong" and not is_localized:
+            return "color_grading"
+        return "splice_or_retouch"
+
+    return {
+        "portrait": "clean_portrait",
+        "full_body": "clean_full_body",
+        "nature": "clean_nature",
+    }.get(scene_type, "clean_general")
 
 
 def analyze_image_for_user(
@@ -1262,6 +1969,11 @@ def analyze_image_for_user(
     model_score: float | None,
     model_label: int | None,
     decision_threshold: float = 0.40,
+    *,
+    ai_result: Mapping[str, Any] | None = None,
+    region_result: Mapping[str, Any] | None = None,
+    jpeg_plus_alert: bool = False,
+    human_only_region: bool = False,
 ) -> UserAnalysisReport:
     """Fotoğrafı sade Türkçe rapor ve isteğe bağlı bölgesel odaklarla analiz et."""
     raw = ip.analyze_raw(str(image_path))
@@ -1270,34 +1982,74 @@ def analyze_image_for_user(
     image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
     image_hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
 
-    verdict_level, verdict_title, risk_percent, _ = _resolve_verdict(
+    ai = _parse_ai_result(ai_result)
+    reg = _parse_region_result(region_result)
+
+    # Sahne tespiti (AI modunda da doğru sahne etiketi gösterilir)
+    pose = _detect_pose_mediapipe(image_rgb, orig_shape)
+    face = _detect_face_mediapipe(image_rgb, orig_shape)
+    if face is None:
+        face = _detect_face_opencv(image_bgr)
+    if pose is not None:
+        scene_type = "full_body"
+    elif face is not None:
+        scene_type = "portrait"
+    elif _is_nature_scene(image_hsv):
+        scene_type = "nature"
+    else:
+        scene_type = "general"
+
+    # 1. TAM YAPAY ZEKÂ MODU: sıfır organ/yüz halkası, tamamen ayrı AI rapor kartları
+    if ai.available and ai.p_ai >= ai.ai_threshold:
+        ai_pct = int(round(np.clip(ai.p_ai, 0.0, 1.0) * 100.0))
+        seed = _image_variant_seed(image_bgr, ai_pct)
+        v_title, v_summary, ai_findings = _build_ai_report(
+            ai=ai,
+            scene_type=scene_type,
+            jpeg_plus_alert=bool(jpeg_plus_alert),
+            seed=seed,
+        )
+        return UserAnalysisReport(
+            verdict_level="ai",
+            verdict_title=v_title,
+            verdict_summary=v_summary,
+            risk_percent=ai_pct,
+            scene_type=scene_type,
+            scene_label=_SCENE_LABELS[scene_type],
+            is_localized=False,
+            regions=(),
+            findings=ai_findings,
+            diagnosis_kind="ai_generated",
+        )
+
+    # 2. GERÇEK / İNSAN FOTOĞRAFI MODU
+    verdict_level, _legacy_title, risk_percent, used_score = _resolve_verdict(
         model_score=model_score,
         model_label=model_label,
         decision_threshold=decision_threshold,
         features=features,
     )
 
+    if jpeg_plus_alert:
+        if verdict_level == "low":
+            verdict_level = "high"
+        risk_percent = max(risk_percent, 78)
+
     v3_maps = _safe_v3_maps(image_bgr)
     susp_map = _compute_suspicion_map(raw, v3_maps=v3_maps)
 
-    # Sahne, kişi ön plan maskesi ve anatomik işaret noktası tespiti
-    pose = _detect_pose_mediapipe(image_rgb, orig_shape)
-    face = _detect_face_mediapipe(image_rgb, orig_shape)
-    if face is None:
-        face = _detect_face_opencv(image_bgr)
     person_mask = _detect_person_mask(image_rgb, orig_shape) if (pose is not None or face is not None) else None
     if pose is not None and person_mask is not None:
-        # Bel koridorunu ön plan kişi siluetiyle kesiştir (arka plan sızıntısını önle).
         masked_waist = cv2.bitwise_and(pose.waist_mask, person_mask)
         if cv2.countNonZero(masked_waist) >= 60:
             pose.waist_mask = masked_waist
             pose.torso_left_strip = cv2.bitwise_and(pose.torso_left_strip, person_mask)
             pose.torso_right_strip = cv2.bitwise_and(pose.torso_right_strip, person_mask)
 
-    # Kümeli kopyala-yapıştır odaklarını önceliklendir (bilateral yüz simetrisini filtreleyerek!).
+    # Kümeli kopyala-yapıştır odakları (bilateral yüz simetrisi filtresi korunuyor!)
     has_clustered_copy = False
     raw_regions: list[_RawRegion] = []
-    if verdict_level != "low":
+    if verdict_level != "low" or jpeg_plus_alert:
         kp_detail = _safe_detailed_keypoints(image_bgr)
         if kp_detail is not None:
             clustered = getattr(kp_detail, "clustered_pairs", ()) or ()
@@ -1309,80 +2061,167 @@ def analyze_image_for_user(
                     has_clustered_copy = True
                     raw_regions = copy_regs
 
-    if raw_regions:
-        is_localized = True
-    else:
-        is_localized, raw_regions = _extract_localized_regions(susp_map, verdict_level)
+    # Uzman 3 füzyonu: yalnızca insan/portre sahnelerinde öğrenilmiş maske ve temiz selfie koruması
+    is_human_scene = scene_type in {"portrait", "full_body"}
+    region_winner: str | None = None
+    learned_regions: list[SuspiciousRegion] = []
+    clean_selfie_suppressed = False
+    strong_classic_cut = max(float(decision_threshold) + 0.14, 0.58)
+    classic_is_low = (
+        not jpeg_plus_alert
+        and not has_clustered_copy
+        and (used_score < strong_classic_cut)
+        and (model_label != 1 or used_score < max(float(decision_threshold) + 0.08, 0.50))
+    )
+    borderline_classic_on_very_clean_face = (
+        not jpeg_plus_alert
+        and used_score < float(decision_threshold) + 0.10
+        and reg.edit_prob < 0.25
+    )
 
-    if pose is not None:
-        scene_type = "full_body"
-    elif face is not None:
-        scene_type = "portrait"
-    elif _is_nature_scene(image_hsv):
-        scene_type = "nature"
-    else:
-        scene_type = "general"
+    if (not human_only_region or is_human_scene) and reg.available:
+        if (reg.edit_prob < _REGION_CLEAN_GUARD and classic_is_low) or borderline_classic_on_very_clean_face:
+            # Temiz selfie koruması: yanlış ELA/SIFT organ halkalarını bastır.
+            clean_selfie_suppressed = True
+            has_clustered_copy = False
+            raw_regions = []
+            is_localized = False
+        elif reg.edit_prob >= _REGION_DETECT_MIN:
+            if reg.top_edits:
+                region_winner = reg.top_edits[0][0]
+            reg_severity = "high" if reg.edit_prob >= _REGION_HIGH_MIN else "medium"
+            if reg.edit_prob >= _REGION_HIGH_MIN:
+                verdict_level = "high"
+                risk_percent = max(risk_percent, int(round(reg.edit_prob * 100.0)))
+            elif verdict_level == "low":
+                verdict_level = "medium"
+                risk_percent = max(risk_percent, int(round(reg.edit_prob * 100.0)))
 
-    severity = "medium" if verdict_level == "medium" else "high"
+            if (
+                not jpeg_plus_alert
+                and not has_clustered_copy
+                and reg.mask_map is not None
+                and region_winner is not None
+            ):
+                extracted = _extract_regions_from_learned_mask(
+                    reg.mask_map,
+                    orig_shape,
+                    region_winner,
+                    reg_severity,
+                )
+                if extracted:
+                    learned_regions = extracted
+
     regions: list[SuspiciousRegion] = []
-    if is_localized:
-        for reg in raw_regions:
-            label = _label_region(reg, face, pose, person_mask)
+    if clean_selfie_suppressed:
+        is_localized = False
+        regions = []
+    elif learned_regions:
+        is_localized = True
+        regions = learned_regions
+    elif raw_regions:
+        is_localized = True
+        severity = "medium" if verdict_level == "medium" else "high"
+        for rr in raw_regions:
+            label = _label_region(rr, face, pose, person_mask)
             regions.append(
                 SuspiciousRegion(
-                    cx=reg.cx,
-                    cy=reg.cy,
-                    rx=reg.rx,
-                    ry=reg.ry,
-                    intensity=reg.intensity,
+                    cx=rr.cx,
+                    cy=rr.cy,
+                    rx=rr.rx,
+                    ry=rr.ry,
+                    intensity=rr.intensity,
                     label=label,
                     severity=severity,
                 )
             )
     else:
-        raw_regions = []
+        is_localized, fallback_raw = _extract_localized_regions(susp_map, verdict_level)
+        if is_localized:
+            severity = "medium" if verdict_level == "medium" else "high"
+            for rr in fallback_raw:
+                label = _label_region(rr, face, pose, person_mask)
+                regions.append(
+                    SuspiciousRegion(
+                        cx=rr.cx,
+                        cy=rr.cy,
+                        rx=rr.rx,
+                        ry=rr.ry,
+                        intensity=rr.intensity,
+                        label=label,
+                        severity=severity,
+                    )
+                )
 
-    findings: list[ReportItem] = []
-    findings.append(_check_copy_or_splice(features, verdict_level, is_localized, has_clustered_copy, regions, face=face))
-
-    if face is not None:
-        findings.extend(
-            _check_face_and_skin(
-                image_bgr=image_bgr,
-                image_hsv=image_hsv,
-                susp_map=susp_map,
-                face=face,
-                labeled_regions=regions,
-                verdict_level=verdict_level,
-                v3_maps=v3_maps,
-            )
+    # Yardımcı sinyaller (rapor çeşitliliği ve klasik yedek teşhis için)
+    face_hits: set[str] = set()
+    if face is not None and not clean_selfie_suppressed:
+        face_hits = _measure_face_signals(
+            image_bgr=image_bgr,
+            image_hsv=image_hsv,
+            susp_map=susp_map,
+            face=face,
+            labeled_regions=regions,
+            verdict_level=verdict_level,
+            v3_maps=v3_maps,
         )
+    waist_hit = (
+        _measure_waist_signal(image_bgr, susp_map, pose, regions, verdict_level)
+        if (pose is not None and not clean_selfie_suppressed)
+        else False
+    )
+    color_state = _measure_global_color(image_bgr, image_hsv, scene_type)
+    grid_shift = _has_grid_shift(v3_maps, verdict_level)
 
-    if pose is not None:
-        findings.append(
-            _check_waist(
-                image_bgr=image_bgr,
-                susp_map=susp_map,
-                pose=pose,
-                labeled_regions=regions,
-                verdict_level=verdict_level,
-            )
-        )
+    orb_inliers = int(round(float(features.get("orb_inlier_count", 0.0) or 0.0)))
+    sift_inliers = int(round(float(features.get("sift_inlier_count", 0.0) or 0.0)))
+    has_copy_move = (
+        bool(jpeg_plus_alert)
+        or has_clustered_copy
+        or (face is None and (orb_inliers >= 4 or sift_inliers >= 4))
+    )
 
-    grid_item = _check_grid_consistency(v3_maps, verdict_level)
-    if grid_item is not None:
-        findings.append(grid_item)
+    diagnosis_kind = _choose_diagnosis_kind(
+        verdict_level=verdict_level,
+        scene_type=scene_type,
+        jpeg_plus_alert=bool(jpeg_plus_alert),
+        has_clustered_copy=has_clustered_copy,
+        region_winner=region_winner,
+        regions=regions,
+        face_hits=face_hits,
+        waist_hit=waist_hit,
+        color_state=color_state,
+        is_localized=is_localized,
+    )
 
-    findings.append(_check_global_color(image_bgr, image_hsv, scene_type, verdict_level))
+    seed = _image_variant_seed(image_bgr, risk_percent)
+    verdict_title, verdict_summary, findings = _build_dynamic_human_report(
+        diagnosis_kind=diagnosis_kind,
+        verdict_level=verdict_level,
+        scene_type=scene_type,
+        risk_percent=risk_percent,
+        is_localized=is_localized,
+        regions=regions,
+        color_state=color_state,
+        grid_shift=grid_shift,
+        has_copy_move=has_copy_move,
+        jpeg_plus_alert=bool(jpeg_plus_alert),
+        face_hits=face_hits,
+        waist_hit=waist_hit,
+        ai=ai,
+        reg=reg,
+        seed=seed,
+    )
 
     return UserAnalysisReport(
         verdict_level=verdict_level,
         verdict_title=verdict_title,
-        verdict_summary=_build_verdict_summary(verdict_level, is_localized, regions),
+        verdict_summary=verdict_summary,
         risk_percent=risk_percent,
         scene_type=scene_type,
         scene_label=_SCENE_LABELS[scene_type],
         is_localized=is_localized,
         regions=tuple(regions),
-        findings=tuple(findings),
+        findings=findings,
+        diagnosis_kind=diagnosis_kind,
     )

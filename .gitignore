@@ -20,6 +20,7 @@ Thumbs.db
 # Heavy / local data & trained model artifacts
 data/*
 !data/.gitkeep
+exports/
 models/*.joblib
 !models/rf_model.joblib
 reports/user_feedback.jsonl
