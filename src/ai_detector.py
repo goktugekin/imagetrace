@@ -150,6 +150,7 @@ def load_ai_expert(
             class_names = tuple(str(x) for x in ckpt.get("class_names", CLASS_NAMES))
             img_size = int(ckpt.get("img_size", DEFAULT_IMG_SIZE))
             ai_threshold = float(ckpt.get("ai_threshold", DEFAULT_AI_THRESHOLD))
+            classic_threshold = float(ckpt.get("classic_threshold", 0.72))
             model_arch = str(ckpt.get("model_arch", MODEL_ARCH))
             val_metrics = ckpt.get("val_metrics", {})
         elif isinstance(ckpt, dict):
@@ -157,6 +158,7 @@ def load_ai_expert(
             class_names = CLASS_NAMES
             img_size = DEFAULT_IMG_SIZE
             ai_threshold = DEFAULT_AI_THRESHOLD
+            classic_threshold = 0.72
             model_arch = MODEL_ARCH
             val_metrics = {}
         else:
@@ -177,6 +179,7 @@ def load_ai_expert(
             "class_names": class_names,
             "img_size": img_size,
             "ai_threshold": ai_threshold,
+            "classic_threshold": classic_threshold,
             "model_arch": model_arch,
             "val_metrics": val_metrics,
             "transform": build_eval_transform(img_size),
@@ -213,6 +216,7 @@ def predict_ai_expert(
     class_names = tuple(model_bundle.get("class_names", CLASS_NAMES))
     img_size = int(model_bundle.get("img_size", DEFAULT_IMG_SIZE))
     ai_threshold = float(model_bundle.get("ai_threshold", DEFAULT_AI_THRESHOLD))
+    classic_threshold = float(model_bundle.get("classic_threshold", 0.72))
     transform = model_bundle.get("transform") or build_eval_transform(img_size)
 
     pil_img = _to_pil_rgb(image_bgr_or_rgb, is_bgr=is_bgr)
@@ -234,6 +238,7 @@ def predict_ai_expert(
         "p_ai": p_ai,
         "pred_class": pred_class,
         "ai_threshold": ai_threshold,
+        "classic_threshold": classic_threshold,
         "available": True,
     }
 

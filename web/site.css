@@ -1,0 +1,17 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+:host,#landing{
+ --background:0 0% 10%;--foreground:0 0% 96%;--primary:119 99% 46%;--primary-foreground:0 0% 4%;--secondary:0 0% 18%;--secondary-foreground:0 0% 96%;--muted:0 0% 16%;--muted-foreground:0 0% 60%;--accent:119 99% 46%;--accent-foreground:0 0% 4%;--destructive:0 84% 60%;--border:0 0% 20%;--input:0 0% 20%;--ring:119 99% 46%;--radius:.5rem;--nav-button:0 0% 18%;--hero-bg:0 0% 8%;
+}
+section{min-height:100svh!important}
+.shade{background:linear-gradient(90deg,#000a,transparent 70%),linear-gradient(0deg,#0008,transparent 66%),#0004}
+nav{background:linear-gradient(#0009,transparent)}
+.action{@apply pointer-events-auto px-4 sm:px-6 md:px-8 py-3 md:py-4 text-sm rounded-sm}
+button{min-height:44px;cursor:pointer}
+button:focus-visible{outline:3px solid white;outline-offset:3px}
+dialog::backdrop{background:#000b;backdrop-filter:blur(10px)}
+.lens{position:absolute;width:85vmin;aspect-ratio:1;left:67%;top:46%;transform:translate(-50%,-50%) rotate(-28deg) scaleX(.88);border-radius:50%;background:radial-gradient(circle at 46% 45%,#020805 12%,#143b28 14%,#000 19%,#0c1a14 25%,transparent 26%,#010403 34%,#232b26 35%,#101514 37%,#030706 45%,transparent 46%,#0a100d 49%,#242926 50%,#080908 58%,#050805 65%,#3f5245 66%,#101312 67%),repeating-conic-gradient(#1b2920 0deg,#000 1deg);box-shadow:0 0 100px #14ff4322}
+.lens:before{content:"";position:absolute;inset:16%;border-radius:100%;border:2px solid #39ff71;box-shadow:0 0 30px #00ff6b99,inset 0 0 20px #00ff6b55}
+@media(max-width:640px){h1{font-size:clamp(2.2rem,12vw,3rem)!important}.lens{top:32%;left:57%}.shade{background:linear-gradient(0deg,#000e 10%,#0002 75%)}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}

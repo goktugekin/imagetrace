@@ -90,6 +90,7 @@ def joint_decision(
     ai_threshold: float = 0.60,
     region_prob: float | None = None,
     region_edits: tuple[str, ...] = (),
+    region_threshold: float = 0.62,
 ) -> tuple[str, str]:
     """JPEG Plus ve uzman çıktılarını tek bir Türkçe karar ve açıklamaya çevir."""
     plus = decision.get("alert")
@@ -145,6 +146,8 @@ def joint_decision(
 
     strong_classic_cut = max(ml_thr + 0.14, 0.58)
     ai_borderline_cut = max(0.38, ai_thr - 0.18)
+    reg_strong_cut = _clamp_threshold(region_threshold, 0.62)
+    reg_review_cut = max(0.45, reg_strong_cut - 0.16)
 
     # 1. Tam Yapay Zekâ Üretimi baskın karar
     if ai_p is not None and ai_p >= ai_thr:
@@ -162,7 +165,7 @@ def joint_decision(
     # 2. JPEG Plus kopyalama eşleşmesi
     if plus:
         agreements: list[str] = []
-        if region_names and reg_p is not None and reg_p >= 0.45:
+        if region_names and reg_p is not None and reg_p >= reg_review_cut:
             agreements.append(f"yerel bölge analizi ({region_text})")
         if ai_p is not None and ai_p >= ai_borderline_cut:
             agreements.append("yapay zekâ ön kontrolü")
@@ -183,7 +186,7 @@ def joint_decision(
         )
 
     # 3. Öğrenilmiş yerel bölge düzenlemesi (yüksek güven)
-    if region_names and reg_p is not None and reg_p >= 0.62:
+    if region_names and reg_p is not None and reg_p >= reg_strong_cut:
         extra = ""
         if ml_label == 1:
             extra = " Klasik düzenleme taraması da bu yönde sinyal verdi."
@@ -198,7 +201,7 @@ def joint_decision(
     # 4. Güçlü klasik düzenleme / ekleme sinyali
     if ml_label == 1 and ml_p is not None and ml_p >= strong_classic_cut:
         extra = ""
-        if region_names and reg_p is not None and reg_p >= 0.45:
+        if region_names and reg_p is not None and reg_p >= reg_review_cut:
             extra = f" Yerel tarama da {region_text} alanında fark gördü."
         elif ai_p is not None and ai_p >= ai_borderline_cut:
             extra = " Yapay zekâ ön kontrolü de sınırda bir iz bildirdi."
@@ -214,7 +217,7 @@ def joint_decision(
         reasons.append(f"yapay zekâ ön kontrolü sınırda bir sinyal verdi ({_pct(ai_p)})")
     if in_margin:
         reasons.append("kopyalama bölge skoru karar eşiğine çok yakın kaldı")
-    if reg_p is not None and reg_p >= 0.45:
+    if reg_p is not None and reg_p >= reg_review_cut:
         if region_names:
             reasons.append(f"{region_text} alanında orta düzey bir düzenleme farkı izlendi ({_pct(reg_p)})")
         else:

@@ -1,35 +1,45 @@
-# ImageTrace
+# ImageTrace V4 | Site ve modeller
 
-**Hasan Göktuğ Ekin ve Emir Furkan Altınbaş**
+Windows 64 bit ve Python 3.13 için CPU sürümü. Model ağırlıkları pakete dahildir. Eğitim gerekmez.
 
-ImageTrace, JPEG fotoğraflarda düzenleme izlerini ve kopyalanan bölgeleri inceler. Streamlit uygulaması aynı dosyayı iki motora gönderir ve tek karar gösterir. Model ağırlıkları depoya dahildir. Uygulamayı çalıştırmak için veri seti indirmeniz veya modeli eğitmeniz gerekmez.
+1. Arşivin tamamını kısa bir klasör yoluna çıkar. Klasör yapısını koru.
+2. Baslat.cmd dosyasını çalıştır. İlk açılışta internet gerekir. Bağımlılıklar .venv içine kurulur.
+3. Tarayıcı otomatik açılmazsa http://127.0.0.1:8550 adresine git.
+4. Örnekler menüsünden Düzenlenmiş · Montaj seçeneğiyle kontrol edebilirsin. Durdurmak için terminalde Ctrl+C kullan.
 
-## Kurulum
+## Elle çalıştırma
 
-Python 3.13 ile doğrulandı. Depo kökünde bir sanal ortam oluşturup etkinleştirin.
+PowerShell'de app.py dosyasının bulunduğu klasörde sırayla çalıştır.
 
-```powershell
-python -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-.venv\Scripts\python.exe -m streamlit run app.py
-```
+    py -3.13 -m venv .venv
+    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+    $env:IMAGETRACE_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
+    .\.venv\Scripts\python.exe -m streamlit run app.py --server.address=127.0.0.1 --server.port=8550
 
-Linux ve macOS üzerinde Python yolu `.venv/bin/python` olur. Yükleme sınırı 10 MB ve 20 megapikseldir. Paneldeki iki örneği de kullanabilirsiniz.
+## İçerik
 
-## Ortak karar
+app.py arayüzü açar. models, src, motor ve yerel klasörlerini bir arada tut.
+demo_samples içinde 12 örnek vardır. Eğitim ve değerlendirme veri setleri dahil değildir.
+Testleri çalıştırmak için kurulumdan sonra .\.venv\Scripts\python.exe -B -m unittest discover komutunu kullan.
+Model kararı ve ısı haritası incelemeye yardımcı olur. Tek başına sahtecilik kanıtı sayılmaz.
 
-Ana kararı JPEG Plus verir. Bölge skoru, ilgili filtrenin karar eşiğine en fazla 0,02 uzaklıktaysa düzenleme modelinin kararı belirleyici olur. Bölge skoru yoksa JPEG Plus kararı korunur. Isı haritası yalnızca JPEG Plus tarafından işaretlenen bölgeleri gösterir.
+## Sonuç ekranı
 
-Ek ağ önceki sonuca geri dönerse uygulama inceleme ister. Bir motor çalışmazsa eksik analizle kesin sonuç verilmez. İki skorun ortalaması alınmaz. Tek başına bu sonuç adli kanıt oluşturmaz.
+Isı haritası sekmesinde kaynak seç. Karşılaştır görünümünde yeşil ayırıcıyı sürükle.
++ ve − düğmeleri ile 1×–6× arasında yakınlaştırabilirsin. Yakınlaştırdıktan sonra
+görüntüyü sürükle. Ortala ayırıcıyı ortaya getirir. Sıfırla ölçeği de geri alır.
+PDF raporunu indir düğmesi orijinal görüntüyü ve seçili haritayı tam kadraj verir.
+Teknik izler ve JPEG farkı temiz görüntülerde de görülebilir.
 
-- `src/features.py` güncel V3 şemasında 33 özellik çıkarır. `src/train_rf.py` türetilen ölçüleri kayıtlı 50 sütun sırasına göre hazırlar. `models/rf_model.joblib` içindeki sınıflandırıcı Histogram Gradient Boosting modelidir.
-- `motor/imagetrace_plus.py` kopyalama izlerini inceler. Standart JPEG 75, 85 ve 95 için ek bölge ağını ve fotometrik filtreyi kullanır. Kaynak ve yapıştırılan alan birlikte işaretlenebilir. [Motorun ayrıntıları](JPEG_PLUS.md)
-- `src/joint_decision.py` iki kararı birleştirir. `app.py` ısı haritasını, orijinali, büyüteci ve bulguları gösterir. Geri bildirim düğmeleri yerel `reports/user_feedback.jsonl` dosyasına yazar.
+## Geliştirme
 
-## Kontrol
-
-```shell
-python -B -m unittest test_features_v2 motor.test_jpeg_destek test_joint_decision
-```
-
-`reports/` altındaki önceki deneyler ilgili modelleri ayrı ayrı değerlendirir. Ortak kararın başarı oranı bu raporlardan çıkarılamaz. Eski 13 ve 21 özellikli arayüzler `extract_features_v1` ve `extract_features_v2` ile kullanılabilir.
+Bu paket uygulamayı tek başına çalıştırmak için hazırlanmıştır. Kendi model
+değişikliklerin varsa önce ayrı klasörde dene. Projenin tamamını üzerine kopyalama.
+Giriş ekranı landing.py ve web/ altında, sonuç ekranı app.py, site_ui.py ve site.css
+dosyalarında bulunur. scan_ui.py analiz ilerlemesini, alarm_trace.py oturum içi
+karar incelemesini ve pdf_report.py raporu yönetir. Harita bileşenleri yerel/arayuz.py,
+yerel/karsilastir.py ve yerel/karsilastir.html dosyalarındadır.
+web/dist derlenmiş olarak gelir. Siteyi açmak için Node.js gerekmez.
+React kodunu değiştirirsen Node.js 22.12+ ile web klasöründe npm ci ve ardından
+npx vite build çalıştır. Ana sayfadaki 3B Spline sahnesi internet kullanır.
+Bağlantı olmadığında alternatif arka plan gösterilir. Analiz yerel çalışır.

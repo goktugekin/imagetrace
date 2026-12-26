@@ -5,7 +5,7 @@ Evaluates the live combined pipeline:
   - Uzman 2: 3-class ConvNeXt-Tiny deep visual detector (``models/ai_expert.pt``)
   - Uzman 3: Human face/body region edit localizer (``models/region_expert.pt``)
   - JPEG Plus copy-move detector (``motor.imagetrace_plus.analyze_bytes``)
-  - Fusion: ``src.joint_decision.joint_decision``
+  - Fusion: ``app.analyze_combined``
   - Dynamic Turkish diagnostics: ``src.forensic_explainer.analyze_image_for_user``
 
 Evaluated splits (all held-out / external, zero training tuning):
@@ -23,14 +23,11 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
 import json
-import math
-import os
 from pathlib import Path
 import re
 import sys
@@ -53,13 +50,12 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 
-from motor.imagetrace_plus import analyze_bytes as jpeg_plus_analyze_bytes
-from src.forensic_explainer import UserAnalysisReport, analyze_image_for_user
-from src.joint_decision import joint_decision
+
+from src.forensic_explainer import UserAnalysisReport
+from app import analyze_combined
 from src.train_rf import DEFAULT_MODEL_PATH, load_model_bundle, predict_with_bundle
 from src.vision_bridge import (
     FEATURE_SCHEMA_VERSION,
-    extract_features,
     get_vision_mode,
 )
 
@@ -98,38 +94,6 @@ _FORBIDDEN_JARGON_RE = re.compile(
 )
 
 
-def _init_cv_worker() -> None:
-    cv2.setNumThreads(1)
-
-
-def _extract_features_worker(path_str: str) -> tuple[str, dict[str, float] | None, str | None]:
-    try:
-        feats = extract_features(Path(path_str))
-        return path_str, {k: float(v) for k, v in feats.items()}, None
-    except Exception as exc:
-        return path_str, None, f"{type(exc).__name__}: {exc}"
-
-
-def _jpeg_plus_worker(path_str: str) -> tuple[str, dict[str, Any]]:
-    try:
-        raw_bytes = Path(path_str).read_bytes()
-        res = jpeg_plus_analyze_bytes(raw_bytes)
-        dec = dict(res.get("decision") or {})
-        heat = res.get("heat")
-        heat_nonzero = int(np.count_nonzero(heat)) if heat is not None else 0
-        return path_str, {
-            "decision": dec,
-            "heat_nonzero": heat_nonzero,
-            "error": None,
-        }
-    except Exception as exc:
-        return path_str, {
-            "decision": {"alert": None, "fallback": True},
-            "heat_nonzero": 0,
-            "error": f"{type(exc).__name__}: {exc}",
-        }
-
-
 def _resolve_path(raw_str: str, base_dir: Path) -> Path:
     p = Path(raw_str)
     if p.is_absolute():
@@ -141,14 +105,6 @@ def _resolve_path(raw_str: str, base_dir: Path) -> Path:
     if cand_base.is_file():
         return cand_base
     return cand_base
-
-
-def _read_bgr(path: Path) -> np.ndarray:
-    raw = path.read_bytes()
-    img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
-    if img is None or img.size == 0:
-        raise ValueError(f"Görsel çözülemedi: {path}")
-    return img
 
 
 def _read_gray(path: Path) -> np.ndarray:
@@ -194,168 +150,20 @@ def _binary_metrics(y_true: list[int], y_pred: list[int], scores: list[float] | 
     return out
 
 
-def _select_region_edits(region_res: Mapping[str, Any] | None, edit_threshold: float) -> tuple[str, ...]:
-    """Mirror app.py::_extract_region_edits verbatim for joint_decision parity."""
-    _ = edit_threshold
-    if not isinstance(region_res, Mapping) or not bool(region_res.get("available")):
-        return ()
-    raw_prob = region_res.get("edit_prob")
-    region_prob = float(raw_prob) if isinstance(raw_prob, (int, float)) and not isinstance(raw_prob, bool) else None
-    top_edits = region_res.get("top_edits") or ()
-    picked: list[str] = []
-    for item in top_edits:
-        if isinstance(item, (tuple, list)) and len(item) >= 2:
-            name, score = str(item[0]).strip().lower(), item[1]
-            if isinstance(score, (int, float)) and not isinstance(score, bool) and float(score) >= 0.45:
-                picked.append(name)
-    if not picked and region_prob is not None and region_prob >= 0.45:
-        edit_types = region_res.get("edit_types") or {}
-        if isinstance(edit_types, Mapping) and edit_types:
-            best_name = max(
-                edit_types.items(),
-                key=lambda kv: float(kv[1]) if isinstance(kv[1], (int, float)) and not isinstance(kv[1], bool) else -1.0,
-            )[0]
-            picked.append(str(best_name).strip().lower())
-    return tuple(picked)
-
-
-def _call_joint_decision(
-    rf_label: int | None,
-    plus_decision: Mapping[str, Any],
-    *,
-    rf_score: float | None,
-    ml_threshold: float,
-    ai_res: Mapping[str, Any] | None,
-    region_res: Mapping[str, Any] | None,
-    region_threshold: float,
-) -> tuple[str, str]:
-    ai_prob = float(ai_res["p_ai"]) if ai_res and ai_res.get("available") else None
-    ai_thresh = float(ai_res["ai_threshold"]) if ai_res and ai_res.get("available") else 0.60
-    region_prob = float(region_res["edit_prob"]) if region_res and region_res.get("available") else None
-    region_edits = _select_region_edits(region_res, region_threshold)
-    return joint_decision(
-        rf_label,
-        dict(plus_decision),
-        ml_prob=rf_score,
-        ml_threshold=ml_threshold,
-        ai_prob=ai_prob,
-        ai_threshold=ai_thresh,
-        region_prob=region_prob,
-        region_edits=region_edits,
-    )
-
-
-def _call_explainer(
-    image_path: Path,
-    features: Mapping[str, float],
-    rf_score: float | None,
-    rf_label: int | None,
-    *,
-    ml_threshold: float,
-    ai_res: Mapping[str, Any] | None,
-    region_res: Mapping[str, Any] | None,
-    plus_decision: Mapping[str, Any] | None,
-) -> UserAnalysisReport:
-    plus_alert = bool(plus_decision.get("alert")) if plus_decision and plus_decision.get("alert") is not None else False
-    return analyze_image_for_user(
-        image_path,
-        features,
-        rf_score,
-        rf_label,
-        decision_threshold=ml_threshold,
-        ai_result=dict(ai_res) if ai_res is not None else None,
-        region_result=dict(region_res) if region_res is not None else None,
-        jpeg_plus_alert=plus_alert,
-    )
-
-
-def _extract_features_batch(
-    paths: list[Path],
-    workers: int,
-    label: str,
-) -> tuple[dict[str, dict[str, float]], list[str]]:
-    unique = sorted({str(p.resolve()) for p in paths})
-    out: dict[str, dict[str, float]] = {}
-    errors: list[str] = []
-    if not unique:
-        return out, errors
-    t0 = time.perf_counter()
-    print(f"[Uzman 1 features] {label}: {len(unique)} unique images (workers={workers})...")
-    with ProcessPoolExecutor(max_workers=workers, initializer=_init_cv_worker) as pool:
-        futures = [pool.submit(_extract_features_worker, p) for p in unique]
-        done = 0
-        for fut in as_completed(futures):
-            path_str, feats, err = fut.result()
-            done += 1
-            if feats is not None:
-                out[path_str] = feats
-            else:
-                errors.append(f"{path_str}: {err}")
-            if done % 250 == 0 or done == len(unique):
-                print(f"  features {done}/{len(unique)} ({time.perf_counter() - t0:.1f}s)")
-    return out, errors
-
-
-def _run_jpeg_plus_batch(
-    paths: list[Path],
-    workers: int,
-    label: str,
-) -> tuple[dict[str, dict[str, Any]], int]:
-    unique = sorted({str(p.resolve()) for p in paths})
-    out: dict[str, dict[str, Any]] = {}
-    errors = 0
-    if not unique:
-        return out, 0
-    t0 = time.perf_counter()
-    print(f"[JPEG Plus] {label}: {len(unique)} unique images (workers={workers})...")
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_jpeg_plus_worker, p) for p in unique]
-        done = 0
-        for fut in as_completed(futures):
-            path_str, res = fut.result()
-            done += 1
-            out[path_str] = res
-            if res.get("error"):
-                errors += 1
-            if done % 100 == 0 or done == len(unique):
-                rate = done / max(time.perf_counter() - t0, 1e-6)
-                print(f"  jpeg_plus {done}/{len(unique)} ({time.perf_counter() - t0:.1f}s, {rate:.2f} img/s, errs={errors})")
-    return out, errors
-
-
-def _run_gpu_experts_batch(
-    paths: list[Path],
-    ai_bundle: Any,
-    region_bundle: Any,
-    *,
-    run_region_set: set[str],
-    label: str,
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[str]]:
-    unique = sorted({str(p.resolve()) for p in paths})
-    ai_out: dict[str, dict[str, Any]] = {}
-    reg_out: dict[str, dict[str, Any]] = {}
-    errors: list[str] = []
-    if not unique:
-        return ai_out, reg_out, errors
-    t0 = time.perf_counter()
-    ai_dev = ai_bundle.get("device", "unknown") if isinstance(ai_bundle, Mapping) else "none"
-    reg_dev = region_bundle.get("device", "unknown") if isinstance(region_bundle, Mapping) else "none"
-    print(
-        f"[Uzman 2/3 GPU] {label}: {len(unique)} unique images "
-        f"(region on {len(run_region_set)}, ai_dev={ai_dev}, reg_dev={reg_dev})..."
-    )
-    for idx, path_str in enumerate(unique, start=1):
-        try:
-            bgr = _read_bgr(Path(path_str))
-            if ai_bundle is not None and predict_ai_expert is not None:
-                ai_out[path_str] = dict(predict_ai_expert(bgr, ai_bundle, is_bgr=True))
-            if region_bundle is not None and predict_region_expert is not None and path_str in run_region_set:
-                reg_out[path_str] = dict(predict_region_expert(bgr, region_bundle))
-        except Exception as exc:
-            errors.append(f"{path_str}: {type(exc).__name__}: {exc}")
-        if idx % 300 == 0 or idx == len(unique):
-            print(f"  gpu {idx}/{len(unique)} ({time.perf_counter() - t0:.1f}s)")
-    return ai_out, reg_out, errors
+def _shared_batch(paths, rf, ai, region):
+    """Keep compact results. A failed sample must never be scored as negative."""
+    features, synthetic, regions, decisions = {}, {}, {}, {}
+    for path in sorted({Path(p).resolve() for p in paths}):
+        p = str(path)
+        data = analyze_combined(path.read_bytes(), rf, ai_bundle=ai, region_bundle=region)
+        if not data["complete"]:
+            raise RuntimeError(f"{path} — {data['joint_decision'][1]}")
+        features[p] = data["features"]
+        synthetic[p] = data["ai_result"]
+        regions[p] = data["region_result"]
+        decisions[p] = dict(decision=data["jpeg_plus"]["decision"], joint=data["joint_decision"],
+                            report=data["user_report"], rf=(data["rf_label"], data["rf_score"]))
+    return features, synthetic, regions, decisions
 
 
 def _strip_mask_for_json(reg_res: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -474,24 +282,11 @@ def _eval_dataset_10k(
         feats = feat_map.get(p)
         ai_res = ai_map.get(p)
         reg_res = reg_map.get(p)
-        plus_entry = plus_map.get(p) if plus_enabled else None
-        plus_dec = plus_entry["decision"] if plus_entry else {"alert": False, "fallback": False}
-
-        if feats is None:
-            missing_features += 1
-            rf_label, rf_score = None, None
-        else:
-            rf_label, rf_score = predict_with_bundle(rf_bundle, feats)
-
-        title, _note = _call_joint_decision(
-            rf_label,
-            plus_dec,
-            rf_score=rf_score,
-            ml_threshold=ml_threshold,
-            ai_res=ai_res,
-            region_res=reg_res,
-            region_threshold=region_threshold,
-        )
+        plus_entry = plus_map[p]
+        plus_dec = plus_entry["decision"]
+        rf_label, rf_score = plus_entry["rf"]
+        title, _note = plus_entry["joint"]
+        report = plus_entry["report"]
 
         cls = class_map[row["category"]]
         sub = row["subcategory"]
@@ -658,33 +453,11 @@ def _eval_paired_human(
         feats = feat_map.get(p)
         ai_res = ai_map.get(p)
         reg_res = reg_map.get(p)
-        plus_entry = plus_map.get(p) if plus_enabled else None
-        plus_dec = plus_entry["decision"] if plus_entry else {"alert": False, "fallback": False}
-
-        if feats is not None:
-            rf_label, rf_score = predict_with_bundle(rf_bundle, feats)
-        else:
-            rf_label, rf_score = None, None
-
-        title, _note = _call_joint_decision(
-            rf_label,
-            plus_dec,
-            rf_score=rf_score,
-            ml_threshold=ml_threshold,
-            ai_res=ai_res,
-            region_res=reg_res,
-            region_threshold=region_threshold,
-        )
-        report = _call_explainer(
-            img_path,
-            feats or {},
-            rf_score,
-            rf_label,
-            ml_threshold=ml_threshold,
-            ai_res=ai_res,
-            region_res=reg_res,
-            plus_decision=plus_dec,
-        )
+        plus_entry = plus_map[p]
+        plus_dec = plus_entry["decision"]
+        rf_label, rf_score = plus_entry["rf"]
+        title, _note = plus_entry["joint"]
+        report = plus_entry["report"]
 
         reg_prob = float(reg_res["edit_prob"]) if reg_res and reg_res.get("available") else 0.0
         reg_flag = 1 if reg_prob >= region_threshold else 0
@@ -825,23 +598,11 @@ def _eval_external_pack(
         feats = feat_map.get(p)
         ai_res = ai_map.get(p)
         reg_res = reg_map.get(p)
-        plus_entry = plus_map.get(p) if plus_enabled else None
-        plus_dec = plus_entry["decision"] if plus_entry else {"alert": False, "fallback": False}
-
-        if feats is not None:
-            rf_label, rf_score = predict_with_bundle(rf_bundle, feats)
-        else:
-            rf_label, rf_score = None, None
-
-        title, _note = _call_joint_decision(
-            rf_label,
-            plus_dec,
-            rf_score=rf_score,
-            ml_threshold=ml_threshold,
-            ai_res=ai_res,
-            region_res=reg_res,
-            region_threshold=region_threshold,
-        )
+        plus_entry = plus_map[p]
+        plus_dec = plus_entry["decision"]
+        rf_label, rf_score = plus_entry["rf"]
+        title, _note = plus_entry["joint"]
+        report = plus_entry["report"]
         ai_flag = 1 if (ai_res and ai_res.get("available") and float(ai_res["p_ai"]) >= float(ai_res["ai_threshold"])) else 0
         ai_p_real = float(ai_res["p_real"]) if ai_res and ai_res.get("available") else 1.0
         plus_flag = 1 if plus_dec.get("alert") else 0
@@ -961,33 +722,11 @@ def _eval_stress_casia(
         feats = feat_map.get(p)
         ai_res = ai_map.get(p)
         reg_res = reg_map.get(p)
-        plus_entry = plus_map.get(p) if plus_enabled else None
-        plus_dec = plus_entry["decision"] if plus_entry else {"alert": False, "fallback": False}
-
-        if feats is not None:
-            rf_label, rf_score = predict_with_bundle(rf_bundle, feats)
-        else:
-            rf_label, rf_score = None, None
-
-        title, _note = _call_joint_decision(
-            rf_label,
-            plus_dec,
-            rf_score=rf_score,
-            ml_threshold=ml_threshold,
-            ai_res=ai_res,
-            region_res=reg_res,
-            region_threshold=region_threshold,
-        )
-        report = _call_explainer(
-            sp,
-            feats or {},
-            rf_score,
-            rf_label,
-            ml_threshold=ml_threshold,
-            ai_res=ai_res,
-            region_res=reg_res,
-            plus_decision=plus_dec,
-        )
+        plus_entry = plus_map[p]
+        plus_dec = plus_entry["decision"]
+        rf_label, rf_score = plus_entry["rf"]
+        title, _note = plus_entry["joint"]
+        report = plus_entry["report"]
 
         n += 1
         by_q[q_key]["n"] += 1
@@ -1057,37 +796,13 @@ def _pick_qualitative_samples(
     """Select 6 distinct held-out test samples and audit Turkish diagnosis quality."""
     def _score_candidate(path: Path, category_tag: str, ground_truth: str) -> dict[str, Any]:
         p = str(path.resolve())
-        feats = feat_map.get(p)
-        if feats is None:
-            feats = extract_features(path)
-        rf_label, rf_score = predict_with_bundle(rf_bundle, feats)
         ai_res = ai_map.get(p)
         reg_res = reg_map.get(p)
-        plus_entry = plus_map.get(p) if plus_enabled else None
-        if plus_entry is not None:
-            plus_dec = plus_entry["decision"]
-        else:
-            _, plus_entry = _jpeg_plus_worker(p)
-            plus_dec = plus_entry["decision"]
-        title, note = _call_joint_decision(
-            rf_label,
-            plus_dec,
-            rf_score=rf_score,
-            ml_threshold=ml_threshold,
-            ai_res=ai_res,
-            region_res=reg_res,
-            region_threshold=region_threshold,
-        )
-        report = _call_explainer(
-            path,
-            feats,
-            rf_score,
-            rf_label,
-            ml_threshold=ml_threshold,
-            ai_res=ai_res,
-            region_res=reg_res,
-            plus_decision=plus_dec,
-        )
+        plus_entry = plus_map[p]
+        plus_dec = plus_entry["decision"]
+        rf_label, rf_score = plus_entry["rf"]
+        title, note = plus_entry["joint"]
+        report = plus_entry["report"]
         return {
             "sample_slot": category_tag,
             "ground_truth": ground_truth,
@@ -1109,7 +824,7 @@ def _pick_qualitative_samples(
                 "verdict_level": report.verdict_level,
                 "verdict_title": report.verdict_title,
                 "verdict_summary": report.verdict_summary,
-                "risk_percent": int(report.risk_percent),
+                "explainer_risk_percent": int(report.risk_percent),
                 "scene_type": report.scene_type,
                 "scene_label": report.scene_label,
                 "diagnosis_kind": getattr(report, "diagnosis_kind", "unknown"),
@@ -1376,22 +1091,14 @@ def main() -> None:
     parser.add_argument("--ai-model", type=Path, default=DEFAULT_AI_MODEL)
     parser.add_argument("--region-model", type=Path, default=DEFAULT_REGION_MODEL)
     parser.add_argument("--report-out", type=Path, default=DEFAULT_REPORT_OUT)
-    parser.add_argument("--feat-workers", type=int, default=min(12, os.cpu_count() or 4))
-    parser.add_argument("--plus-workers", type=int, default=4)
-    parser.add_argument(
-        "--plus-scope",
-        choices=("all", "benchmarks", "none"),
-        default="benchmarks",
-        help="Run live JPEG Plus on all eval sets, external/stress benchmarks (+ optional stratified ds10k sample), or none (qualitative always runs JPEG Plus).",
-    )
-    parser.add_argument(
-        "--plus-ds10k-per-group",
-        type=int,
-        default=25,
-        help="When --plus-scope=benchmarks, also run live JPEG Plus on N deterministic ds10k test images per group (real, copy_move, splice, ai_generated). 0 disables.",
-    )
+    parser.add_argument("--plus-scope", choices=("all",), default="all")
+    parser.add_argument("--local", action="store_true", help="Check local JPEG samples with the site pipeline.")
     args = parser.parse_args()
 
+    if args.local:
+        from deney.rapor import run
+        run(_REPO_ROOT / "demo_samples", _REPO_ROOT / "deney" / "asama1.json")
+        return
     t_start = time.perf_counter()
     print("=== ImageTrace V4 End-to-End Pipeline Verification ===")
 
@@ -1443,50 +1150,9 @@ def main() -> None:
 
     # 3. Run Uzman 1 features, Uzman 2/3 GPU inference, and JPEG Plus on unique paths
     all_paths = ds10k_paths + paired_paths + ext_v1_paths + ext_v2_paths + stress_paths
-    feat_map, feat_errors = _extract_features_batch(all_paths, args.feat_workers, "all eval sets")
-
-    region_set = {str(p.resolve()) for p in (paired_paths + ext_v1_paths + ext_v2_paths + stress_paths)}
-    # Also run region expert on real/classic subset of ds10k_test so joint_decision matches live app.py.
-    region_set.update(str(p.resolve()) for p in ds10k_paths)
-    ai_map, reg_map, gpu_errors = _run_gpu_experts_batch(
-        all_paths,
-        ai_bundle,
-        region_bundle,
-        run_region_set=region_set,
-        label="all eval sets",
-    )
-
-    plus_map: dict[str, dict[str, Any]] = {}
-    plus_errors = 0
-    ds10k_plus_subset: list[dict[str, str]] = []
-    if args.plus_scope == "all":
-        plus_map, plus_errors = _run_jpeg_plus_batch(all_paths, args.plus_workers, "all eval sets")
-    elif args.plus_scope == "benchmarks":
-        plus_targets = list(ext_v1_paths + ext_v2_paths + stress_paths)
-        if args.plus_ds10k_per_group > 0:
-            import random as _random
-
-            rng = _random.Random(42)
-            groups: dict[str, list[dict[str, str]]] = {
-                "real": [r for r in ds10k_test if r["category"] == "gercek"],
-                "copy_move": [r for r in ds10k_test if r["subcategory"] == "kopyala_yapistir"],
-                "splice": [r for r in ds10k_test if r["subcategory"] == "ekleme_splice"],
-                "ai_generated": [r for r in ds10k_test if r["category"] == "yapay_zeka"],
-            }
-            for grp_rows in groups.values():
-                ordered = sorted(grp_rows, key=lambda r: r["image_id"])
-                k = min(args.plus_ds10k_per_group, len(ordered))
-                chosen = rng.sample(ordered, k)
-                ds10k_plus_subset.extend(chosen)
-                plus_targets.extend(_resolve_path(r["rel_path"], args.ds10k_dir) for r in chosen)
-        plus_map, plus_errors = _run_jpeg_plus_batch(
-            plus_targets,
-            args.plus_workers,
-            f"external + stress benchmarks + {len(ds10k_plus_subset)} stratified ds10k test",
-        )
-    plus_on_ds10k = args.plus_scope == "all"
-    plus_on_paired = args.plus_scope == "all"
-    plus_on_bench = args.plus_scope in ("all", "benchmarks")
+    feat_map, ai_map, reg_map, plus_map = _shared_batch(all_paths, rf_bundle, ai_bundle, region_bundle)
+    feat_errors, gpu_errors, plus_errors = [], [], 0
+    plus_on_ds10k = plus_on_paired = plus_on_bench = True
 
     # 4. Evaluate each benchmark
     ds10k_res = _eval_dataset_10k(
@@ -1500,22 +1166,6 @@ def main() -> None:
         reg_map=reg_map,
         plus_map=plus_map,
         plus_enabled=plus_on_ds10k,
-    )
-    ds10k_4engine_subset_res = (
-        _eval_dataset_10k(
-            ds10k_plus_subset,
-            args.ds10k_dir,
-            rf_bundle=rf_bundle,
-            ml_threshold=ml_threshold,
-            region_threshold=region_threshold,
-            feat_map=feat_map,
-            ai_map=ai_map,
-            reg_map=reg_map,
-            plus_map=plus_map,
-            plus_enabled=True,
-        )
-        if ds10k_plus_subset
-        else None
     )
     paired_res = (
         _eval_paired_human(
@@ -1583,17 +1233,6 @@ def main() -> None:
     print(f"  Binary AI vs Rest  : {ds10k_res['binary_uzman2_ai_vs_rest']}")
     print(f"  Combined Strict    : {ds10k_res['binary_combined_strict']}")
     print(f"  Combined Broad     : {ds10k_res['binary_combined_broad_incl_review']}")
-    if ds10k_4engine_subset_res is not None:
-        print(f"\n--- Stratified 4-Engine Subset (incl. live JPEG Plus, n={ds10k_4engine_subset_res['n_test']}) ---")
-        for cls_name in ("real", "classic_manipulated", "ai_generated"):
-            c = ds10k_4engine_subset_res["per_class"][cls_name]
-            print(
-                f"  {cls_name:<20} n={c['n']:>3} | RF+={c['rf_pos']:>3} | AI={c['ai_pred_ai']:>3} | "
-                f"Plus={c['plus_alert']:>3} | Joint[AI={c['joint_ai']}, Sup={c['joint_suspicious']}, Inc={c['joint_review']}, Tem={c['joint_clean']}]"
-            )
-        for sub_name, sub_v in ds10k_4engine_subset_res["subcategories"].items():
-            print(f"    sub={sub_name}: {sub_v}")
-
     print("\n" + "=" * 76)
     print("PAIRED HUMAN V4 HELD-OUT TEST SUMMARY")
     print("=" * 76)
@@ -1689,7 +1328,6 @@ def main() -> None:
         },
         "leakage_checks": leakage,
         "dataset_10k_v4_test": ds10k_res,
-        "dataset_10k_v4_test_4engine_subset": ds10k_4engine_subset_res,
         "paired_human_v4_test": paired_res,
         "external_eval_v1": ext_v1_res,
         "external_eval_v2": ext_v2_res,

@@ -261,6 +261,8 @@ def load_region_expert(
         mask_size = int(ckpt.get("mask_size", DEFAULT_MASK_SIZE))
         edit_threshold = float(ckpt.get("edit_threshold", DEFAULT_EDIT_THRESHOLD))
         type_threshold = float(ckpt.get("type_threshold", DEFAULT_TYPE_THRESHOLD))
+        global_logit_temp = float(ckpt.get("global_logit_temp", 1.0))
+        global_logit_bias = float(ckpt.get("global_logit_bias", 0.0))
         raw_per_type = ckpt.get("per_type_thresholds")
         per_type_thresholds = (
             {str(k): float(v) for k, v in raw_per_type.items()}
@@ -281,6 +283,8 @@ def load_region_expert(
             "edit_types": edit_types,
             "edit_threshold": edit_threshold,
             "type_threshold": type_threshold,
+            "global_logit_temp": global_logit_temp,
+            "global_logit_bias": global_logit_bias,
             "per_type_thresholds": per_type_thresholds,
             "val_metrics": dict(ckpt.get("val_metrics", {})),
             "model_arch": str(ckpt.get("model_arch", MODEL_ARCH)),
@@ -293,6 +297,7 @@ def load_region_expert(
 def _empty_result(
     edit_types: tuple[str, ...] = EDIT_TYPES,
     hw: tuple[int, int] = (0, 0),
+    edit_threshold: float = DEFAULT_EDIT_THRESHOLD,
 ) -> dict[str, Any]:
     h, w = int(hw[0]), int(hw[1])
     return {
@@ -300,6 +305,7 @@ def _empty_result(
         "edit_types": {name: 0.0 for name in edit_types},
         "mask_map": np.zeros((max(h, 0), max(w, 0)), dtype=np.float32),
         "top_edits": [],
+        "edit_threshold": float(edit_threshold),
         "available": False,
     }
 
@@ -330,6 +336,8 @@ def predict_region_expert(
     img_size = int(model_bundle.get("img_size", DEFAULT_IMG_SIZE))
     edit_threshold = float(model_bundle.get("edit_threshold", DEFAULT_EDIT_THRESHOLD))
     type_threshold = float(model_bundle.get("type_threshold", DEFAULT_TYPE_THRESHOLD))
+    global_logit_temp = float(model_bundle.get("global_logit_temp", 1.0))
+    global_logit_bias = float(model_bundle.get("global_logit_bias", 0.0))
     per_type_thr = model_bundle.get("per_type_thresholds") or {}
     device = model_bundle.get("device", torch.device("cpu"))
     model: nn.Module = model_bundle["model"]
@@ -341,7 +349,9 @@ def predict_region_expert(
 
         with torch.inference_mode():
             outputs = model(tensor)
-            edit_prob = float(torch.sigmoid(outputs["global_edit_logit"].float())[0, 0].item())
+            raw_global_logit = outputs["global_edit_logit"].float()
+            cal_global_logit = (raw_global_logit + global_logit_bias) / max(1e-4, global_logit_temp)
+            edit_prob = float(torch.sigmoid(cal_global_logit)[0, 0].item())
             edit_probs_arr = torch.sigmoid(outputs["edit_logits"].float())[0].cpu().numpy().astype(np.float32)
             if "aux_mask_logits" in outputs:
                 aux_probs = torch.sigmoid(outputs["aux_mask_logits"].float())[0].cpu().numpy().astype(np.float32)
@@ -371,7 +381,8 @@ def predict_region_expert(
             "edit_types": edit_map,
             "mask_map": mask_hw,
             "top_edits": top_edits,
+            "edit_threshold": edit_threshold,
             "available": True,
         }
     except Exception:
-        return _empty_result(edit_types=edit_types, hw=(h, w))
+        return _empty_result(edit_types=edit_types, hw=(h, w), edit_threshold=edit_threshold)

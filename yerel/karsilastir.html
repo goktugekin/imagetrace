@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Orijinal fotoğraf ve ısı haritası</title>
+<style>
+*{box-sizing:border-box} html,body{overflow:hidden;scrollbar-width:none}
+body{margin:0;font:500 13px "Segoe UI",sans-serif;color:#eee}
+#compare{--cut:50%;position:relative;width:100%;max-width:__LIMIT__px;aspect-ratio:__WIDTH__/__HEIGHT__;margin:auto;overflow:hidden;border-radius:9px;background:#101010;user-select:none}
+img,#control{position:absolute;inset:0;width:100%;height:100%;margin:0}
+img{pointer-events:none}
+#left{clip-path:inset(0 calc(100% - var(--cut)) 0 0)}
+#control{cursor:ew-resize;opacity:0;touch-action:pan-y;z-index:3}
+#compare:focus-within{outline:2px solid #08eb04;outline-offset:-3px}
+.tag{position:absolute;top:12px;background:#080808d9;padding:6px 11px;border-radius:6px;font-weight:600;letter-spacing:.02em}
+#before{left:12px}#after{right:12px}
+#divider{position:absolute;left:var(--cut);top:0;height:100%;width:2px;background:white;transform:translateX(-50%);box-shadow:0 0 4px #0009}
+#grip{position:absolute;top:50%;left:clamp(23px,var(--cut),calc(100% - 23px));transform:translate(-50%,-50%);display:grid;place-items:center;width:44px;height:44px;border-radius:50%;background:#08eb04;color:#090909;box-shadow:0 2px 14px #0006}
+#control:focus-visible~#grip{outline:3px solid white;outline-offset:2px}
+#control:active~#grip{background:white}
+footer{display:flex;align-items:center;justify-content:space-between;gap:10px;color:#c0c0c0;line-height:1.45;padding-top:6px}
+button{border:none;background:transparent;color:#fafafa;font:inherit;min-height:44px;padding:0 6px;white-space:nowrap;cursor:pointer}
+button:hover,button:focus-visible{color:#08eb04}
+@media(max-width:440px){.tag{top:6px;padding:4px 8px;font-size:12px}footer{font-size:12px}}
+#left{position:absolute;inset:0;pointer-events:none}
+#compare{touch-action:pan-y}
+#compare.zoom,#compare.zoom #control{touch-action:none;cursor:grab}
+#compare.zoom:active,#compare.zoom:active #control{cursor:grabbing}
+#compare.zoom #grip{z-index:4;cursor:ew-resize}
+.single :is(#control,#left,#before,#divider,#grip){display:none}
+.toolbar{display:flex;align-items:center;gap:6px;margin-bottom:9px}
+.toolbar button{border-radius:7px;background:#252525;border:1px solid #444;padding:0 10px}
+#plus,#minus{font-size:22px;min-width:44px}
+#level{min-width:42px;text-align:center;font-weight:600;color:#08eb04}
+#reset{margin-left:auto}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,#compare:focus-visible{outline:2px solid #08eb04;outline-offset:-2px}
+footer{padding:10px 0 3px}
+@media(max-width:355px){.toolbar{gap:3px}.toolbar button{padding:0 6px}#level{min-width:34px}}
+</style>
+</head>
+<body>
+<div class="toolbar">
+<button id="minus" aria-label="Uzaklaştır">−</button><output id="level" aria-live="polite">1×</output><button id="plus" aria-label="Yakınlaştır">+</button>
+<button id="reset">Sıfırla</button><button id="center" __CENTER__>Ortala</button>
+</div>
+<div id="compare" __MODE__>
+<img src="__MAP__" alt="Seçili katmanların ısı haritası" draggable="false">
+<div id="left"><img src="__ORIGINAL__" alt="Orijinal fotoğraf" draggable="false"></div>
+<span class="tag" id="before">Orijinal</span><span class="tag" id="after">Isı haritası</span>
+<input id="control" type="range" min="0" max="100" step="1" value="50" aria-label="Orijinal fotoğrafın görünür payı" aria-describedby="hint">
+<div id="divider" aria-hidden="true"></div>
+<div id="grip" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8l-5 5 5 5M17 8l5 5-5 5"/></svg></div>
+</div>
+<footer><span id="hint"></span></footer>
+<script>
+const get=id=>document.getElementById(id)
+const frame=get("compare"),slider=get("control"),single=frame.classList.contains("single")
+let scale=1, x=0, y=0, drag=null
+const clamp=(v,b)=>Math.min(b,Math.max(-b,v))
+function render(){
+ const w=frame.clientWidth,h=frame.clientHeight,n=Number(slider.value)
+ x=clamp(x,w*(scale-1)/2)
+ y=clamp(y,h*(scale-1)/2)
+ for(const img of frame.querySelectorAll("img"))img.style.transform="translate("+x+"px,"+y+"px) scale("+scale+")"
+ frame.style.setProperty("--cut",n+"%")
+ slider.setAttribute("aria-valuetext","Orijinal yüzde "+n+", "+get("after").textContent+" yüzde "+(100-n))
+ get("before").hidden=single||w*n/100<108
+ get("after").hidden=!single&&w*(100-n)/100<160
+ get("level").textContent=scale.toFixed(1).replace(".0","").replace(".",",")+"×"
+ get("minus").disabled=scale<=1
+ get("plus").disabled=scale>=6
+ frame.classList.toggle("zoom",scale>1)
+ get("hint").textContent=scale>1?"Görüntüyü sürükleyerek gezinin.":single?"Yakınlaştırmak için + tuşunu kullanın.":"Karşılaştırmak için yeşil ayırıcıyı sürükleyin."
+}
+function zoom(to,atX=0,atY=0){
+ const old=scale
+ scale=Math.max(1,Math.min(6,to))
+ x=atX+(x-atX)*scale/old
+ y=atY+(y-atY)*scale/old
+ render()
+}
+get("minus").onclick=()=>zoom(scale-.5)
+get("plus").onclick=()=>zoom(scale+.5)
+get("reset").onclick=()=>{slider.value=single?0:50;x=y=0;zoom(1)}
+get("center").onclick=()=>{slider.value=50;render()}
+slider.addEventListener("input",render)
+frame.addEventListener("keydown",e=>{
+ if(e.key==="+"||e.key==="=")zoom(scale+.5)
+ else if(e.key==="-")zoom(scale-.5)
+ else if(e.key==="0")get("reset").click()
+ else if((single||e.shiftKey)&&e.key.startsWith("Arrow")){
+  x+=e.key==="ArrowLeft"?32:e.key==="ArrowRight"?-32:0
+  y+=e.key==="ArrowUp"?32:e.key==="ArrowDown"?-32:0
+  render()
+ }else return
+ e.preventDefault()
+})
+function move(e){
+ if(!drag||drag.id!==e.pointerId)return
+ if(drag.pan){x=drag.x+e.clientX-drag.px;y=drag.y+e.clientY-drag.py}
+ else{const box=frame.getBoundingClientRect();slider.value=Math.round((e.clientX-box.left)*100/box.width)}
+ render()
+}
+frame.addEventListener("pointerdown",e=>{
+ if(!e.isPrimary||e.button!==0)return
+ e.preventDefault()
+ const box=get("grip").getBoundingClientRect()
+ const pan=single||(scale>1&&Math.abs(e.clientX-box.left-box.width/2)>23)
+ drag={id:e.pointerId,x,y,px:e.clientX,py:e.clientY,pan}
+ ;(single?frame:slider).focus({preventScroll:true})
+ frame.setPointerCapture(e.pointerId)
+ move(e)
+})
+frame.addEventListener("pointermove",move)
+for(const name of ["pointercancel","pointerup","lostpointercapture"])frame.addEventListener(name,()=>{drag=null})
+frame.addEventListener("wheel",e=>{
+ if(e.ctrlKey||e.metaKey)return
+ if(scale===1&&e.deltaY>0)return
+ e.preventDefault()
+ const b=frame.getBoundingClientRect()
+ zoom(scale+(e.deltaY<0?.5:-.5),e.clientX-b.left-b.width/2,e.clientY-b.top-b.height/2)
+},{passive:false})
+new ResizeObserver(render).observe(frame)
+render()
+
+</script></body></html>

@@ -1,0 +1,354 @@
+{
+  "version": "v5.0",
+  "img_size": 384,
+  "mask_size": 96,
+  "model_size_mb": 43.87,
+  "elapsed_seconds": 1308.9,
+  "global_logit_temp": 2.98392,
+  "global_logit_bias": -1.2179,
+  "edit_threshold": 0.62,
+  "type_threshold": 0.608,
+  "per_type_thresholds": {
+    "eyes": 0.72,
+    "nose": 0.6,
+    "lips": 0.43,
+    "skin": 0.75,
+    "waist": 0.85,
+    "background": 0.3
+  },
+  "val_clean_full_body_fp": 0.0308,
+  "val_metrics": {
+    "n_samples": 864,
+    "n_clean": 342,
+    "n_edited": 522,
+    "edit_threshold": 0.62,
+    "type_threshold": 0.608,
+    "clean_fp_rate": 0.0409,
+    "global_f1": 0.5876,
+    "global_precision": 0.9409,
+    "global_recall": 0.4272,
+    "global_roc_auc": 0.7571,
+    "global_pr_auc": 0.8526,
+    "edit_type_macro_f1": 0.6113,
+    "hard_organ_auc_mean": 0.9203,
+    "hard_organ_iou_mean": 0.4012,
+    "mask_iou_mean": 0.4183,
+    "peak_in_mask_hit_rate": 0.6954,
+    "peak_in_dilated_mask_hit_rate": 0.7299,
+    "clean_mask_max_mean": 0.5398,
+    "clean_mask_over_045_rate": 0.5526,
+    "clean_any_type_fp_rate": 0.1199,
+    "per_organ": {
+      "eyes": {
+        "support": 76,
+        "threshold": 0.72,
+        "f1": 0.5763,
+        "precision": 0.8095,
+        "recall": 0.4474,
+        "roc_auc": 0.9128,
+        "mask_iou": 0.2957,
+        "peak_in_mask_hit_rate": 0.6974
+      },
+      "nose": {
+        "support": 80,
+        "threshold": 0.6,
+        "f1": 0.086,
+        "precision": 0.3077,
+        "recall": 0.05,
+        "roc_auc": 0.8677,
+        "mask_iou": 0.4043,
+        "peak_in_mask_hit_rate": 0.5875
+      },
+      "lips": {
+        "support": 79,
+        "threshold": 0.43,
+        "f1": 0.7383,
+        "precision": 0.7857,
+        "recall": 0.6962,
+        "roc_auc": 0.9467,
+        "mask_iou": 0.5064,
+        "peak_in_mask_hit_rate": 0.7215
+      },
+      "skin": {
+        "support": 79,
+        "threshold": 0.75,
+        "f1": 0.92,
+        "precision": 0.9718,
+        "recall": 0.8734,
+        "roc_auc": 0.995,
+        "mask_iou": 0.5892,
+        "peak_in_mask_hit_rate": 0.9367
+      },
+      "waist": {
+        "support": 162,
+        "threshold": 0.85,
+        "f1": 0.347,
+        "precision": 0.6667,
+        "recall": 0.2346,
+        "roc_auc": 0.8793,
+        "mask_iou": 0.2105,
+        "peak_in_mask_hit_rate": 0.5309
+      },
+      "background": {
+        "support": 46,
+        "threshold": 0.3,
+        "f1": 1.0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "roc_auc": 1.0,
+        "mask_iou": 0.9322,
+        "peak_in_mask_hit_rate": 1.0
+      }
+    }
+  },
+  "test_metrics": {
+    "n_samples": 547,
+    "n_clean": 244,
+    "n_edited": 303,
+    "edit_threshold": 0.62,
+    "type_threshold": 0.608,
+    "clean_fp_rate": 0.1352,
+    "global_f1": 0.6849,
+    "global_precision": 0.8413,
+    "global_recall": 0.5776,
+    "global_roc_auc": 0.7953,
+    "global_pr_auc": 0.8485,
+    "edit_type_macro_f1": 0.5084,
+    "hard_organ_auc_mean": 0.8784,
+    "hard_organ_iou_mean": 0.3494,
+    "mask_iou_mean": 0.4699,
+    "peak_in_mask_hit_rate": 0.6799,
+    "peak_in_dilated_mask_hit_rate": 0.7294,
+    "clean_mask_max_mean": 0.5813,
+    "clean_mask_over_045_rate": 0.5861,
+    "clean_any_type_fp_rate": 0.2377,
+    "per_organ": {
+      "eyes": {
+        "support": 45,
+        "threshold": 0.72,
+        "f1": 0.4194,
+        "precision": 0.7647,
+        "recall": 0.2889,
+        "roc_auc": 0.8783,
+        "mask_iou": 0.2325,
+        "peak_in_mask_hit_rate": 0.5778
+      },
+      "nose": {
+        "support": 43,
+        "threshold": 0.6,
+        "f1": 0.04,
+        "precision": 0.1429,
+        "recall": 0.0233,
+        "roc_auc": 0.7828,
+        "mask_iou": 0.2823,
+        "peak_in_mask_hit_rate": 0.4651
+      },
+      "lips": {
+        "support": 44,
+        "threshold": 0.43,
+        "f1": 0.4466,
+        "precision": 0.3898,
+        "recall": 0.5227,
+        "roc_auc": 0.8675,
+        "mask_iou": 0.3642,
+        "peak_in_mask_hit_rate": 0.5455
+      },
+      "skin": {
+        "support": 45,
+        "threshold": 0.75,
+        "f1": 0.6667,
+        "precision": 0.5333,
+        "recall": 0.8889,
+        "roc_auc": 0.9765,
+        "mask_iou": 0.6003,
+        "peak_in_mask_hit_rate": 0.9556
+      },
+      "waist": {
+        "support": 63,
+        "threshold": 0.85,
+        "f1": 0.5161,
+        "precision": 0.8,
+        "recall": 0.381,
+        "roc_auc": 0.8871,
+        "mask_iou": 0.2679,
+        "peak_in_mask_hit_rate": 0.4762
+      },
+      "background": {
+        "support": 63,
+        "threshold": 0.3,
+        "f1": 0.9618,
+        "precision": 0.9265,
+        "recall": 1.0,
+        "roc_auc": 1.0,
+        "mask_iou": 0.95,
+        "peak_in_mask_hit_rate": 1.0
+      }
+    }
+  },
+  "casia_clean_portraits_100": {
+    "n_evaluated": 100,
+    "total_au_cha_found": 980,
+    "excluded_stress_stems": 24,
+    "excluded_train_stems": 470,
+    "strictly_excluded_train_and_stress": true,
+    "edit_threshold": 0.62,
+    "type_threshold": 0.608,
+    "clean_fp_count": 3,
+    "clean_fp_rate": 0.03,
+    "edit_prob_mean": 0.2607,
+    "edit_prob_p95": 0.481,
+    "mask_max_mean": 0.0527,
+    "mask_over_045_rate": 0.05,
+    "any_type_fp_rate": 0.05,
+    "per_type_fp_counts": {
+      "eyes": 1,
+      "nose": 1,
+      "lips": 1,
+      "skin": 0,
+      "waist": 2,
+      "background": 0
+    }
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "loss": 1.3466,
+      "val_gAUC": 0.7126,
+      "val_hAUC": 0.8772,
+      "val_wAUC": 0.8707,
+      "val_tMF1": 0.45,
+      "sel": 0.72,
+      "sec": 108.2
+    },
+    {
+      "epoch": 2,
+      "loss": 1.2707,
+      "val_gAUC": 0.7073,
+      "val_hAUC": 0.8713,
+      "val_wAUC": 0.8619,
+      "val_tMF1": 0.4312,
+      "sel": 0.7107,
+      "sec": 91.3
+    },
+    {
+      "epoch": 3,
+      "loss": 1.2155,
+      "val_gAUC": 0.7248,
+      "val_hAUC": 0.8912,
+      "val_wAUC": 0.8686,
+      "val_tMF1": 0.4658,
+      "sel": 0.7315,
+      "sec": 89.3
+    },
+    {
+      "epoch": 4,
+      "loss": 1.1689,
+      "val_gAUC": 0.7186,
+      "val_hAUC": 0.8877,
+      "val_wAUC": 0.8685,
+      "val_tMF1": 0.4585,
+      "sel": 0.7268,
+      "sec": 90.2
+    },
+    {
+      "epoch": 5,
+      "loss": 1.1532,
+      "val_gAUC": 0.7304,
+      "val_hAUC": 0.8988,
+      "val_wAUC": 0.8759,
+      "val_tMF1": 0.5229,
+      "sel": 0.7509,
+      "sec": 87.6
+    },
+    {
+      "epoch": 6,
+      "loss": 1.1068,
+      "val_gAUC": 0.7227,
+      "val_hAUC": 0.8835,
+      "val_wAUC": 0.8689,
+      "val_tMF1": 0.471,
+      "sel": 0.7299,
+      "sec": 90.0
+    },
+    {
+      "epoch": 7,
+      "loss": 1.0547,
+      "val_gAUC": 0.7367,
+      "val_hAUC": 0.9016,
+      "val_wAUC": 0.8689,
+      "val_tMF1": 0.5501,
+      "sel": 0.7593,
+      "sec": 90.0
+    },
+    {
+      "epoch": 8,
+      "loss": 1.0136,
+      "val_gAUC": 0.7421,
+      "val_hAUC": 0.908,
+      "val_wAUC": 0.8668,
+      "val_tMF1": 0.5764,
+      "sel": 0.7691,
+      "sec": 91.7
+    },
+    {
+      "epoch": 9,
+      "loss": 0.9476,
+      "val_gAUC": 0.7444,
+      "val_hAUC": 0.904,
+      "val_wAUC": 0.8662,
+      "val_tMF1": 0.5966,
+      "sel": 0.7736,
+      "sec": 90.1
+    },
+    {
+      "epoch": 10,
+      "loss": 0.9108,
+      "val_gAUC": 0.7464,
+      "val_hAUC": 0.913,
+      "val_wAUC": 0.8738,
+      "val_tMF1": 0.5684,
+      "sel": 0.771,
+      "sec": 92.1
+    },
+    {
+      "epoch": 11,
+      "loss": 0.8539,
+      "val_gAUC": 0.7448,
+      "val_hAUC": 0.9187,
+      "val_wAUC": 0.8806,
+      "val_tMF1": 0.5989,
+      "sel": 0.7809,
+      "sec": 89.0
+    },
+    {
+      "epoch": 12,
+      "loss": 0.8082,
+      "val_gAUC": 0.7472,
+      "val_hAUC": 0.9157,
+      "val_wAUC": 0.8784,
+      "val_tMF1": 0.6003,
+      "sel": 0.7807,
+      "sec": 90.7
+    },
+    {
+      "epoch": 13,
+      "loss": 0.7539,
+      "val_gAUC": 0.7547,
+      "val_hAUC": 0.9194,
+      "val_wAUC": 0.8734,
+      "val_tMF1": 0.608,
+      "sel": 0.7852,
+      "sec": 89.2
+    },
+    {
+      "epoch": 14,
+      "loss": 0.7352,
+      "val_gAUC": 0.7571,
+      "val_hAUC": 0.9203,
+      "val_wAUC": 0.8793,
+      "val_tMF1": 0.6113,
+      "sel": 0.7879,
+      "sec": 89.0
+    }
+  ]
+}

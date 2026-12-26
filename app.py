@@ -9,6 +9,7 @@ büyüteçli ana inceleme sekmesi ve teşhise özgü Türkçe rapor sunulur.
 
 from __future__ import annotations
 
+from yerel import arayuz, harita
 import hashlib
 import html
 import io
@@ -27,7 +28,7 @@ from PIL import Image
 import streamlit as st
 
 from motor.imagetrace_plus import analyze_bytes
-from src.joint_decision import joint_decision
+from src import decision_pipeline as policy
 from src.baseline_ip import (
     BASELINE_FEATURE,
     DEFAULT_BASELINE_REPORT_PATH,
@@ -60,7 +61,6 @@ MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 MAX_MEGAPIXELS = 20
 MAX_PIXELS = MAX_MEGAPIXELS * 1_000_000
 DEFAULT_DECISION_THRESHOLD = 0.40
-DEFAULT_AI_THRESHOLD = 0.60
 _JPEG_SOI = b"\xff\xd8\xff"
 _APP_ROOT = Path(__file__).resolve().parent
 MODEL_ENV_VAR = "IMAGETRACE_MODEL_PATH"
@@ -100,263 +100,6 @@ _ITEM_STYLES: dict[str, dict[str, str]] = {
         "border": "#ddd6fe",
     },
 }
-
-_PAGE_CSS = """<style>
-#MainMenu, footer, [data-testid="stToolbar"] {visibility: hidden; height: 0;}
-[data-testid="stHeader"] {background: transparent; height: 0;}
-.stApp {
-background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
-color: #0f172a;
-font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
-}
-.block-container {
-max-width: 820px !important;
-padding-top: 2.2rem !important;
-padding-bottom: 2.8rem !important;
-padding-left: 1.25rem !important;
-padding-right: 1.25rem !important;
-}
-.it-header {
-text-align: center;
-margin: 0 auto 1.65rem auto;
-max-width: 640px;
-}
-.it-brand {
-display: inline-flex;
-align-items: center;
-justify-content: center;
-gap: 0.6rem;
-margin-bottom: 0.55rem;
-}
-.it-logo {
-width: 38px;
-height: 38px;
-border-radius: 12px;
-background: linear-gradient(135deg, #0f172a 0%, #334155 100%);
-display: inline-flex;
-align-items: center;
-justify-content: center;
-box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
-}
-.it-title {
-font-size: 2.05rem;
-font-weight: 800;
-letter-spacing: -0.03em;
-color: #0f172a;
-line-height: 1.1;
-}
-.it-subtitle {
-margin: 0;
-font-size: 1.02rem;
-line-height: 1.5;
-color: #475569;
-font-weight: 400;
-}
-[data-testid="stFileUploader"] {
-margin-bottom: 1.1rem;
-}
-[data-testid="stFileUploader"] label {
-display: none !important;
-}
-[data-testid="stFileUploaderDropzone"] {
-background: #ffffff !important;
-border: 2px dashed #cbd5e1 !important;
-border-radius: 18px !important;
-padding: 1.6rem 1.4rem !important;
-box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04) !important;
-transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease !important;
-}
-[data-testid="stFileUploaderDropzone"]:hover {
-border-color: #64748b !important;
-background: #fcfdff !important;
-box-shadow: 0 8px 26px rgba(15, 23, 42, 0.07) !important;
-}
-[data-testid="stFileUploaderDropzone"] button {
-border-radius: 10px !important;
-font-weight: 600 !important;
-background: #0f172a !important;
-color: #ffffff !important;
-border: none !important;
-padding: 0.45rem 1rem !important;
-}
-[data-testid="stFileUploaderDropzone"] button:hover {
-background: #1e293b !important;
-}
-[data-testid="stFileUploaderDropzoneInstructions"] > div,
-[data-testid="stFileUploaderDropzoneInstructions"] span,
-[data-testid="stFileUploaderDropzoneInstructions"] small {
-display: none !important;
-}
-[data-testid="stFileUploaderDropzoneInstructions"] {
-display: flex !important;
-align-items: center !important;
-color: #64748b !important;
-font-size: 0 !important;
-}
-[data-testid="stFileUploaderDropzoneInstructions"]::after {
-content: "Sürükleyip bırakın · JPEG, en fazla 10 MB";
-font-size: 0.9rem !important;
-color: #64748b !important;
-font-weight: 500 !important;
-line-height: 1.4 !important;
-}
-[data-testid="stFileUploaderFile"] {
-background: #ffffff !important;
-border: 1px solid #e2e8f0 !important;
-border-radius: 12px !important;
-padding: 0.45rem 0.75rem !important;
-}
-.it-report-card {
-background: #ffffff;
-border: 1px solid #e2e8f0;
-border-radius: 20px;
-padding: 1.35rem 1.45rem 1.2rem 1.45rem;
-margin: 0.85rem 0 1.4rem 0;
-box-shadow: 0 10px 28px rgba(15, 23, 42, 0.05);
-}
-.it-report-card--ai {
-border-color: #ddd6fe;
-box-shadow: 0 10px 28px rgba(109, 40, 217, 0.08);
-}
-.it-report-header {
-display: flex;
-align-items: center;
-justify-content: space-between;
-gap: 0.75rem;
-flex-wrap: wrap;
-margin-bottom: 0.5rem;
-}
-.it-report-heading {
-font-size: 1.08rem;
-font-weight: 700;
-color: #0f172a;
-letter-spacing: -0.015em;
-}
-.it-report-verdict {
-font-size: 0.96rem;
-font-weight: 700;
-color: #1e293b;
-margin: 0 0 0.25rem 0;
-}
-.it-report-verdict--ai {
-color: #6d28d9;
-}
-.it-report-lead {
-font-size: 0.92rem;
-color: #475569;
-line-height: 1.45;
-margin: 0 0 0.95rem 0;
-}
-.it-scene-badge {
-display: inline-flex;
-align-items: center;
-gap: 0.35rem;
-padding: 0.32rem 0.78rem;
-border-radius: 999px;
-background: #f1f5f9;
-border: 1px solid #e2e8f0;
-color: #334155;
-font-size: 0.82rem;
-font-weight: 600;
-}
-.it-scene-badge--ai {
-background: #f5f3ff;
-border-color: #ddd6fe;
-color: #5b21b6;
-}
-.it-finding-list {
-display: flex;
-flex-direction: column;
-gap: 0.65rem;
-}
-.it-finding-row {
-display: flex;
-align-items: flex-start;
-gap: 0.75rem;
-padding: 0.82rem 0.95rem;
-border-radius: 14px;
-border: 1px solid #e2e8f0;
-}
-.it-finding-icon {
-font-size: 1.15rem;
-line-height: 1.35;
-flex-shrink: 0;
-}
-.it-finding-body {
-min-width: 0;
-flex: 1;
-}
-.it-finding-title {
-font-size: 0.94rem;
-font-weight: 700;
-color: #0f172a;
-margin-bottom: 0.16rem;
-line-height: 1.3;
-}
-.it-finding-summary {
-font-size: 0.9rem;
-color: #334155;
-line-height: 1.45;
-margin: 0;
-}
-.it-feedback-prompt {
-font-size: 0.94rem;
-font-weight: 600;
-color: #334155;
-margin: 0;
-line-height: 1.4;
-}
-.it-feedback-thanks {
-text-align: center;
-background: #f0fdf4;
-border: 1px solid #bbf7d0;
-color: #166534;
-border-radius: 14px;
-padding: 0.68rem 1rem;
-margin: 0 0 1.15rem 0;
-font-size: 0.92rem;
-font-weight: 600;
-}
-[data-testid="stVerticalBlockBorderWrapper"] {
-background: #ffffff !important;
-border-color: #e2e8f0 !important;
-border-radius: 16px !important;
-padding: 0.55rem 0.95rem !important;
-box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04) !important;
-margin-bottom: 0.9rem !important;
-}
-.stButton > button {
-border-radius: 10px !important;
-border: 1px solid #cbd5e1 !important;
-background: #f8fafc !important;
-color: #0f172a !important;
-font-weight: 600 !important;
-font-size: 0.88rem !important;
-padding: 0.38rem 0.85rem !important;
-transition: all 0.16s ease !important;
-box-shadow: none !important;
-}
-.stButton > button:hover {
-background: #ffffff !important;
-border-color: #64748b !important;
-color: #0f172a !important;
-}
-.it-disclaimer {
-text-align: center;
-font-size: 0.82rem;
-color: #64748b;
-margin: 0.4rem auto 0 auto;
-line-height: 1.45;
-}
-iframe[title="streamlit_components_v1.html"],
-[data-testid="stCustomComponentV1"] iframe {
-border: none !important;
-border-radius: 20px !important;
-display: block !important;
-margin: 0 auto !important;
-}
-</style>"""
-
 
 def resolve_model_path() -> Path:
     """Resolve active classic model path from env var override or default path."""
@@ -555,29 +298,6 @@ def _run_region_expert_safe(original_rgb: np.ndarray, region_bundle: Any) -> dic
         return None
 
 
-def _extract_region_edits(region_result: Mapping[str, Any] | None) -> tuple[float | None, tuple[str, ...]]:
-    if not isinstance(region_result, Mapping) or not bool(region_result.get("available")):
-        return None, ()
-    raw_prob = region_result.get("edit_prob")
-    region_prob = float(raw_prob) if isinstance(raw_prob, (int, float)) and not isinstance(raw_prob, bool) else None
-    top_edits = region_result.get("top_edits") or ()
-    picked: list[str] = []
-    for item in top_edits:
-        if isinstance(item, (tuple, list)) and len(item) >= 2:
-            name, score = str(item[0]).strip().lower(), item[1]
-            if isinstance(score, (int, float)) and not isinstance(score, bool) and float(score) >= 0.45:
-                picked.append(name)
-    if not picked and region_prob is not None and region_prob >= 0.45:
-        edit_types = region_result.get("edit_types") or {}
-        if isinstance(edit_types, Mapping) and edit_types:
-            best_name = max(
-                edit_types.items(),
-                key=lambda kv: float(kv[1]) if isinstance(kv[1], (int, float)) and not isinstance(kv[1], bool) else -1.0,
-            )[0]
-            picked.append(str(best_name).strip().lower())
-    return region_prob, tuple(picked)
-
-
 def analyze_uploaded_bytes(
     raw_bytes: bytes,
     bundle: Mapping[str, Any] | None = None,
@@ -587,103 +307,23 @@ def analyze_uploaded_bytes(
     region_result: Mapping[str, Any] | None = None,
     jpeg_plus_alert: bool = False,
 ) -> dict[str, Any]:
-    """Validate JPEG bytes, extract features/visuals, run classic model & build user report."""
-    width, height = validate_uploaded_jpeg(raw_bytes)
-
-    rf_label: int | None = None
-    rf_score: float | None = None
-    raw_threshold = bundle.get("decision_threshold") if bundle is not None else None
-    decision_threshold = (
-        float(raw_threshold)
-        if raw_threshold is not None
-        else DEFAULT_DECISION_THRESHOLD
-    )
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir) / "uploaded.jpg"
-        tmp_path.write_bytes(raw_bytes)
-        features = extract_features(tmp_path)
-        visuals = generate_visuals(tmp_path)
-
-        if bundle is not None and not check_bundle_compatibility(bundle):
-            rf_label, rf_score = predict_with_bundle(bundle, features)
-
-        user_report = analyze_image_for_user(
-            tmp_path,
-            features,
-            rf_score,
-            rf_label,
-            decision_threshold=decision_threshold,
-            ai_result=ai_result,
-            region_result=region_result,
-            jpeg_plus_alert=bool(jpeg_plus_alert),
-        )
-
-    effective_threshold = (
-        float(baseline_threshold)
-        if baseline_threshold is not None
-        else resolve_baseline_threshold(bundle)
-    )
-    baseline_label: int | None = None
-    if effective_threshold is not None:
-        baseline_label = int(
-            predict_baseline([features[BASELINE_FEATURE]], effective_threshold)[0]
-        )
-
-    original_rgb = visuals["original"]
-    regions_to_draw = user_report.regions if user_report.is_localized else ()
-    annotated_rgb = draw_suspicious_regions(original_rgb, regions_to_draw)
-
-    return {
-        "width": width,
-        "height": height,
-        "megapixels": (width * height) / 1_000_000.0,
-        "features": features,
-        "visuals": visuals,
-        "rf_label": rf_label,
-        "rf_score": rf_score,
-        "decision_threshold": decision_threshold,
-        "baseline_threshold": effective_threshold,
-        "baseline_label": baseline_label,
-        "user_report": user_report,
-        "annotated_rgb": annotated_rgb,
-    }
-
-
-def _render_header() -> None:
-    logo_svg = (
-        '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" '
-        'stroke="#f8fafc" stroke-width="2.2" stroke-linecap="round" '
-        'stroke-linejoin="round">'
-        '<circle cx="11" cy="11" r="7"/>'
-        '<path d="m20 20-3.8-3.8"/>'
-        '<circle cx="11" cy="11" r="2.2" fill="#38bdf8" stroke="none"/>'
-        "</svg>"
-    )
-    header_html = (
-        '<div class="it-header">'
-        '<div class="it-brand">'
-        f'<span class="it-logo">{logo_svg}</span>'
-        '<span class="it-title">ImageTrace</span>'
-        "</div>"
-        '<p class="it-subtitle">'
-        "Yapay zekâ üretimi, yerel düzenleme izleri ve kopyalanmış alanları tek ekranda inceleyin."
-        "</p>"
-        "</div>"
-    )
-    st.markdown(header_html, unsafe_allow_html=True)
+    """Eski giriş de tüm modellerle aynı karar akışını kullanır."""
+    if ai_result is not None or region_result is not None or jpeg_plus_alert:
+        raise ValueError("Kısmi uzman çıktıları ortak karar için kullanılamaz.")
+    result = analyze_combined(raw_bytes, bundle, ai_bundle=get_active_ai_bundle(resolve_ai_model_path()),
+                              region_bundle=get_active_region_bundle(resolve_region_model_path()))
+    if baseline_threshold is not None and result["complete"]:
+        result["baseline_threshold"] = baseline_threshold
+        result["baseline_label"] = int(predict_baseline([result["features"][BASELINE_FEATURE]], baseline_threshold)[0])
+    return result
 
 
 def render_decision(title: str, note: str) -> None:
-    accent, bg = _DECISION_PALETTES.get(title, ("#854d0e", "#fffbeb"))
-    safe_title = html.escape(str(title), quote=True)
-    safe_note = html.escape(str(note), quote=True)
+    tone = {"Alarm yok":"clear","Şüpheli":"alert","Yapay Zekâ Üretimi":"ai"}.get(title,"review")
+    mark = {"clear":"M5 12l4 4L19 6","alert":"M12 6v7m0 4v.1","ai":"M12 5l2 5 5 2-5 2-2 5-2-5-5-2 5-2z","review":"M12 11v6m0-10v.1"}[tone]
     st.markdown(
-        f"""<div role="status" style="background:{bg};border:1px solid {accent}40;
-        border-left:5px solid {accent};border-radius:14px;padding:16px 20px;margin-bottom:0.85rem">
-        <div style="font-size:.77rem;letter-spacing:.09em;font-weight:700;color:{accent}">ORTAK KARAR</div>
-        <div style="font-size:1.55rem;font-weight:750;color:{accent};margin:3px 0">{safe_title}</div>
-        <div style="font-size:.95rem;color:#334155;line-height:1.45">{safe_note}</div></div>""",
+        f'<div role="status" class="decision {tone}"><div class="kicker"><svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="{mark}"/></svg>MODEL KARARI</div>'
+        f'<h2>{html.escape(str(title))}</h2><p>{html.escape(str(note))}</p></div>',
         unsafe_allow_html=True,
     )
 
@@ -710,9 +350,7 @@ def _render_report_card(report: UserAnalysisReport) -> None:
 
         style = _ITEM_STYLES.get(item_status, _ITEM_STYLES["info"])
         rows.append(
-            f'<div class="it-finding-row" style="background:{style["bg"]};'
-            f'border-color:{style["border"]};">'
-            f'<span class="it-finding-icon">{style["icon"]}</span>'
+            '<div class="it-finding-row">'
             '<div class="it-finding-body">'
             f'<div class="it-finding-title">{html.escape(item_title, quote=True)}</div>'
             f'<p class="it-finding-summary">{html.escape(item_summary, quote=True)}</p>'
@@ -723,8 +361,8 @@ def _render_report_card(report: UserAnalysisReport) -> None:
     findings_html = "".join(rows)
     if not findings_html:
         findings_html = (
-            '<div class="it-finding-row" style="background:#f1f5f9;border-color:#e2e8f0;">'
-            '<span class="it-finding-icon">ℹ️</span>'
+            '<div class="it-finding-row">'
+            ''
             '<div class="it-finding-body">'
             '<div class="it-finding-title">Genel Değerlendirme</div>'
             '<p class="it-finding-summary">'
@@ -749,7 +387,7 @@ def _render_report_card(report: UserAnalysisReport) -> None:
 def _render_disclaimer() -> None:
     st.markdown(
         '<p class="it-disclaimer">'
-        "Bu sonuç görsel analiz göstergesidir; kesin adli kanıt yerine geçmez."
+        "Analiz bu bilgisayarda yapılır. Sonuçlar tek başına adli kanıt sayılmaz."
         "</p>",
         unsafe_allow_html=True,
     )
@@ -767,7 +405,7 @@ def record_user_feedback(
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "scene_type": str(report.scene_type),
         "verdict_level": str(report.verdict_level),
-        "risk_percent": max(0, min(100, int(report.risk_percent))),
+        "explainer_risk_percent": max(0, min(100, int(report.risk_percent))),
         "feedback": str(feedback_value),
     }
     if joint_title is not None:
@@ -831,12 +469,31 @@ def _render_feedback_row(file_hash: str, report: UserAnalysisReport, joint_title
             )
 
 
-def analyze_combined(
+def analyze_combined(raw_bytes, bundle, *, ai_bundle=None, region_bundle=None, progress=None):
+    """Ortak giriş. Geçersiz dosyalar reddedilir, yarım analiz sınıflandırılmaz."""
+    validate_uploaded_jpeg(raw_bytes)
+    try:
+        for name, model in (("Klasik", bundle), ("Yapay zekâ", ai_bundle), ("Yüz ve vücut", region_bundle)):
+            if model is None:
+                raise policy.Unavailable(name + " modeli yüklenemedi.")
+        policy.require_files()
+        return _analyze_complete(raw_bytes, bundle, ai_bundle=ai_bundle, region_bundle=region_bundle, progress=progress)
+    except policy.Unavailable as exc:
+        reason = str(exc)
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception("Analiz tamamlanamadı")
+        reason = f"Analiz tamamlanamadı ({type(exc).__name__})."
+    return {"joint_decision": (policy.INCOMPLETE, reason), "complete": False, "user_report": None}
+
+
+def _analyze_complete(
     raw_bytes: bytes,
     bundle: Mapping[str, Any],
     *,
     ai_bundle: Any = None,
     region_bundle: Any = None,
+    progress=None,
 ) -> dict[str, Any]:
     """Run JPEG Plus + Uzman 1 + (Uzman 2 + Uzman 3 if loaded) on the exact same bytes."""
     issues = check_bundle_compatibility(bundle)
@@ -844,9 +501,13 @@ def analyze_combined(
         raise ValueError(" ".join(issues) or "Gerçek görüntü işleme modülleri gerekli.")
 
     width, height = validate_uploaded_jpeg(raw_bytes)
-    plus = analyze_bytes(raw_bytes)
-    plus_decision = plus["decision"]
-    plus_alert = bool(plus_decision.get("alert"))
+    try:
+        if progress is not None:
+            progress("copy")
+        plus = analyze_bytes(raw_bytes)
+        plus_decision = plus["decision"]
+    except Exception as exc:
+        raise policy.Unavailable("JPEG kopyalama taraması çalışmadı.") from exc
 
     raw_threshold = bundle.get("decision_threshold")
     decision_threshold = (
@@ -861,14 +522,20 @@ def analyze_combined(
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir) / "uploaded.jpg"
         tmp_path.write_bytes(raw_bytes)
+        if progress is not None:
+            progress("features")
         features = extract_features(tmp_path)
         visuals = generate_visuals(tmp_path)
         original_rgb = visuals["original"]
 
+        if progress is not None:
+            progress("experts")
         rf_label, rf_score = predict_with_bundle(bundle, features)
         ai_result = _run_ai_expert_safe(original_rgb, ai_bundle)
         region_result = _run_region_expert_safe(original_rgb, region_bundle)
 
+        policy.validate(rf_label, rf_score, decision_threshold, plus_decision, ai_result, region_result)
+        plus_alert = plus_decision["alert"]
         user_report = analyze_image_for_user(
             tmp_path,
             features,
@@ -888,33 +555,19 @@ def analyze_combined(
             predict_baseline([features[BASELINE_FEATURE]], effective_threshold)[0]
         )
 
-    regions_to_draw = user_report.regions if user_report.is_localized else ()
-    annotated_rgb = draw_suspicious_regions(original_rgb, regions_to_draw)
-
-    ai_available = isinstance(ai_result, Mapping) and bool(ai_result.get("available"))
-    ai_prob = float(ai_result["p_ai"]) if ai_available and "p_ai" in ai_result else None
-    ai_threshold = (
-        float(ai_result.get("ai_threshold", DEFAULT_AI_THRESHOLD))
-        if ai_available
-        else DEFAULT_AI_THRESHOLD
+    if progress is not None:
+        progress("local")
+    base_joint, joint, local, user_report = policy.resolve(
+        user_report, original_rgb, rf_label, rf_score, decision_threshold, plus_decision, ai_result, region_result
     )
-    if user_report.scene_type in {"portrait", "full_body"}:
-        region_prob, region_edits = _extract_region_edits(region_result)
-    else:
-        region_prob, region_edits = None, ()
-
-    joint = joint_decision(
-        rf_label,
-        plus_decision,
-        ml_prob=rf_score,
-        ml_threshold=decision_threshold,
-        ai_prob=ai_prob,
-        ai_threshold=ai_threshold,
-        region_prob=region_prob,
-        region_edits=region_edits,
-    )
+    if progress is not None:
+        progress("report")
+    if local.get("layers"):
+        local["display_layers"],local["heat"]=harita.render_layers(cv2.cvtColor(original_rgb,cv2.COLOR_RGB2BGR),local)
+    annotated_rgb = draw_suspicious_regions(original_rgb, user_report.regions)
 
     return {
+        "complete": True,
         "width": width,
         "height": height,
         "megapixels": (width * height) / 1_000_000.0,
@@ -930,131 +583,158 @@ def analyze_combined(
         "ai_result": ai_result,
         "region_result": region_result,
         "jpeg_plus": plus,
-        "joint_decision": joint,
+        "joint_decision": joint, "base_joint":base_joint, "local":local,
     }
 
 
 def main() -> None:
-    st.set_page_config(page_title="ImageTrace", page_icon="🔍", layout="centered")
-    st.markdown(_PAGE_CSS, unsafe_allow_html=True)
-    _render_header()
-
-    model_path = resolve_model_path()
-    bundle, load_err = get_active_model_bundle(model_path)
-    if load_err or bundle is None:
-        st.error(load_err or "Model dosyası bulunamadı. models/rf_model.joblib dosyasını kontrol edin.")
+    import site_ui
+    st.set_page_config(page_title="ImageTrace · Fotoğraf analizi", layout="wide")
+    if not st.session_state.get('source'):
+        import landing
+        landing.display()
         return
-
-    ai_model_path = resolve_ai_model_path()
-    region_model_path = resolve_region_model_path()
-    ai_bundle = get_active_ai_bundle(ai_model_path)
-    region_bundle = get_active_region_bundle(region_model_path)
-
-    choice = st.radio(
-        "Görüntü kaynağı",
-        ["Fotoğraf yükle", "Orijinal örnek", "Düzenlenmiş örnek"],
-        horizontal=True,
-        label_visibility="collapsed",
-    )
-    if choice == "Fotoğraf yükle":
-        uploaded = st.file_uploader("Fotoğraf seçin", type=["jpg", "jpeg"], max_upload_size=MAX_FILE_SIZE_MB)
-        st.caption("JPEG · En fazla 10 MB ve 20 megapiksel")
-        if uploaded is None:
-            st.session_state.pop("analysis", None)
-            _render_disclaimer()
-            return
-        raw_bytes = uploaded.getvalue()
-    else:
-        name = "demo_original.jpg" if choice == "Orijinal örnek" else "demo_spliced.jpg"
-        raw_bytes = (_APP_ROOT / "demo_samples" / name).read_bytes()
-
+    site_ui.header()
+    from scan_ui import Scan
+    raw_bytes, set_title = site_ui.source_picker()
+    scan = None
     file_hash = hashlib.sha256(raw_bytes).hexdigest()
-    key = (
-        file_hash,
-        str(model_path),
-        _safe_mtime_ns(model_path),
-        str(ai_model_path),
-        _safe_mtime_ns(ai_model_path),
-        str(region_model_path),
-        _safe_mtime_ns(region_model_path),
-    )
-    cached = st.session_state.get("analysis")
-    if cached is None or cached[0] != key:
-        st.session_state.pop("analysis", None)
-        try:
-            with st.spinner("Yapay zekâ, bölgesel düzenleme ve kopyalama izleri inceleniyor…"):
-                result = analyze_combined(
-                    raw_bytes,
-                    bundle,
-                    ai_bundle=ai_bundle,
-                    region_bundle=region_bundle,
-                )
-        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, cv2.error) as exc:
-            st.error(f"Analiz tamamlanamadı. {exc}")
+    try:
+        validate_uploaded_jpeg(raw_bytes)
+        if not st.session_state.get("analysis") or st.session_state.analysis[0][0] != file_hash:
+            set_title("Fotoğraf inceleniyor")
+            scan = Scan(raw_bytes)
+        model_path = resolve_model_path()
+        bundle, load_err = get_active_model_bundle(model_path)
+        if load_err or bundle is None:
+            st.session_state.pop("analysis", None)
+            render_decision(policy.INCOMPLETE, "Klasik model yüklenemedi.")
+
             return
-        st.session_state.analysis = (key, result)
-    else:
-        result = cached[1]
+
+        ai_model_path = resolve_ai_model_path()
+        region_model_path = resolve_region_model_path()
+        ai_bundle = get_active_ai_bundle(ai_model_path)
+        region_bundle = get_active_region_bundle(region_model_path)
+
+
+        key = (
+            file_hash,
+            tuple(_safe_mtime_ns(p) for p in policy.FILES),
+            ai_bundle is not None, region_bundle is not None,
+            str(model_path),
+            _safe_mtime_ns(model_path),
+            str(ai_model_path),
+            _safe_mtime_ns(ai_model_path),
+            str(region_model_path),
+            _safe_mtime_ns(region_model_path),
+        )
+        cached = st.session_state.get("analysis")
+        if cached is None or cached[0] != key:
+            st.session_state.pop("analysis", None)
+            if scan is None:
+                set_title("Fotoğraf inceleniyor")
+                scan = Scan(raw_bytes)
+            result = analyze_combined(
+                raw_bytes, bundle, ai_bundle=ai_bundle, region_bundle=region_bundle,
+                progress=scan.update,
+            )
+            if not result["complete"]:
+                render_decision(*result["joint_decision"])
+                return
+            st.session_state.analysis = (key, result)
+        else:
+            result = cached[1]
+
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, cv2.error) as exc:
+        st.error(f"Analiz tamamlanamadı. {exc}")
+        return
+    finally:
+        if scan is not None:
+            scan.clear()
+        set_title("Analiz sonucu")
 
     title, note = result["joint_decision"]
-    render_decision(title, note)
-
     plus = result["jpeg_plus"]
     mask = plus["heat"] > 0
     report = result["user_report"]
     has_rings = bool(report.is_localized and report.regions)
 
-    tab_findings, tab_heat, tab_original = st.tabs(
-        ["Analiz ve Bulgular", "Kopyalama Isı Haritası", "Orijinal"]
-    )
-    with tab_findings:
-        html_str, height_px = render_interactive_magnifier(
-            result["visuals"]["original"],
-            result["annotated_rgb"],
-            has_regions=has_rings,
+    summary, viewer = st.columns([1,1.92],gap="medium")
+    with summary, st.container(key="verdict"):
+        render_decision(title, note)
+        if st.session_state.source == 'upload':
+            import alarm_trace
+            alarm_trace.display(result, file_hash, fresh=scan is not None)
+        height,width=result["visuals"]["original"].shape[:2]
+        if title == policy.ALARM and not result["local"].get("layers") and not has_rings and not mask.any():
+            st.caption("Model fotoğraf genelinde bir iz bildirdi. Düzenlemenin yeri belirlenemedi.")
+        site_ui.file_info(width,height,len(raw_bytes))
+        pdf_slot=st.empty()
+        st.download_button("Metin özetini indir", f"ImageTrace\n{width} × {height} piksel\nSHA-256 {file_hash}\n\n{title}\n{note}\n\nSonuç tek başına adli kanıt sayılmaz.".encode("utf-8-sig"), "ImageTrace.txt", "text/plain",on_click="ignore",icon=":material/download:",width="stretch")
+
+        with st.expander("Ayrıntılı bulgular"):
+            st.caption("Aşağıdaki değerler ayrı taramalara aittir. Genel kararın doğruluk yüzdesini göstermez.")
+            st.write(f"Klasik model · {result['rf_score']:.3f} / eşik {result['decision_threshold']:.3f}")
+            st.write(f"Yapay zekâ · {result['ai_result']['p_ai']:.3f} / eşik {result['ai_result']['ai_threshold']:.3f}")
+            st.write("Kopyalama · " + ("Alarm" if plus["decision"]["alert"] else "Alarm yok"))
+            if report.scene_type in {"portrait","full_body"}:
+                st.write(f"Yüz ve vücut · {result['region_result']['edit_prob']:.3f}")
+            st.write("Yerel tarama · " + ("Atlandı" if result["local"].get("skipped") else str(len(result["local"]["layers"]))+" işlem türü işaretlendi"))
+            _render_report_card(report)
+    with viewer, st.container(key="viewer"):
+        tab_findings, tab_local, tab_heat, tab_original = st.tabs(
+            ["Bulgular", "Isı haritası", "Kopyalama", "Orijinal"], default="Isı haritası" if title=="Şüpheli" and result["local"].get("display_layers",result["local"].get("layers")) and not has_rings and not mask.any() else "Bulgular"
         )
-        st.components.v1.html(html_str, height=height_px, scrolling=False)
-        if report.verdict_level == "ai":
-            st.caption(
-                "Görsel bütünüyle yapay zekâ üretimi olarak değerlendirildiği için yerel rötuş halkası çizilmedi."
+        with tab_findings:
+            html_str, _ = render_interactive_magnifier(
+                result["visuals"]["original"],
+                result["annotated_rgb"],
+                has_regions=has_rings,
             )
-        elif has_rings:
-            st.caption(
-                "İşaretli halkaları düğmeden gizleyebilir ve büyüteçle kenar geçişlerini yakından inceleyebilirsiniz."
-            )
-        _render_report_card(report)
+            site_ui.magnifier(html_str)
+            if report.verdict_level == "ai":
+                st.caption(
+                    "Görsel bütünüyle yapay zekâ üretimi olarak değerlendirildiği için yerel rötuş halkası çizilmedi."
+                )
+            elif has_rings:
+                st.caption(
+                    "İşaretli halkaları düğmeden gizleyebilir ve büyüteçle kenar geçişlerini yakından inceleyebilirsiniz."
+                )
 
-    with tab_heat:
-        if title == "Alarm yok" and mask.any():
-            st.caption("İşaretli alanlar bölge adayıdır. Son karar bu adayları alarm olarak kabul etmedi.")
-        st.image(plus["heatmap_overlay"], width="stretch")
-        if mask.any():
-            st.caption("Renkli alanlar kaynak ve kopyayı birlikte gösterebilir. Renkler olasılık belirtmez.")
-        else:
-            st.caption("İşaretlenebilen bir kopyalama bölgesi bulunamadı. Orijinal görüntü gösteriliyor.")
-        ok_png, png_buf = cv2.imencode(".png", mask.astype(np.uint8) * 255)
-        if ok_png:
-            st.download_button(
-                "Bölge maskesini indir",
-                png_buf.tobytes(),
-                "maske.png",
-                "image/png",
-                on_click="ignore",
-            )
+        with tab_local:
+            report_view = arayuz.show(result)
+        from pdf_report import make_pdf
+        from functools import partial
+        pdf_slot.download_button("PDF raporunu indir", partial(make_pdf,result,report_view,file_hash),
+            "ImageTrace-"+file_hash[:10]+".pdf", "application/pdf", on_click="ignore",
+            icon=":material/picture_as_pdf:",width="stretch",type="primary",
+            help="Orijinal fotoğraf ve seçilen harita tam kadraj olarak rapora eklenir.")
 
-    with tab_original:
-        st.image(result["visuals"]["original"], width="stretch")
+        with tab_heat:
+            if title == "Alarm yok" and mask.any():
+                st.caption("İşaretli alanlar bölge adayıdır. Son karar bu adayları alarm olarak kabul etmedi.")
+            st.image(plus["heatmap_overlay"], width="stretch")
+            if mask.any():
+                st.caption("Renkli alanlar kaynak ve kopyayı birlikte gösterebilir. Renkler olasılık belirtmez.")
+            else:
+                st.caption("İşaretlenebilen bir kopyalama bölgesi bulunamadı. Orijinal görüntü gösteriliyor.")
+            ok_png, png_buf = cv2.imencode(".png", mask.astype(np.uint8) * 255)
+            if ok_png and mask.any():
+                st.download_button(
+                    "Bölge maskesini indir",
+                    png_buf.tobytes(),
+                    "maske.png",
+                    "image/png",
+                    on_click="ignore",
+                )
+
+        with tab_original:
+            st.image(result["visuals"]["original"], width="stretch")
 
     with st.expander("Karar nasıl veriliyor?"):
-        st.write(
-            "ImageTrace tek bir göstergeden değil, aynı fotoğraf üzerinde birlikte çalışan katmanlardan karar verir: "
-            "önce görselin yapay zekâ tarafından üretilip üretilmediği kontrol edilir; sentetik görünüm güçlüyse "
-            "gereksiz yüz veya vücut halkası çizilmeden bu sonuç bildirilir. Ardından kopyalanıp yapıştırılmış "
-            "benzer bölgeler taranır; yüz ve vücut fotoğraflarında göz, burun, dudak, cilt, bel ve arka plan gibi "
-            "yerel alanlarda rötuş izi olup olmadığına bakılır ve klasik düzenleme izleriyle birlikte değerlendirilir. "
-            "Analizin bir bölümü tamamlanamazsa kesin hüküm yerine inceleme istenir. Isı haritası sekmesi yalnızca "
-            "kopyalama taramasının bulduğu bölge adaylarını gösterir."
-        )
+        st.write("Model, yapay zekâ üretimi, kopyalama ve bölgesel düzenleme izlerini birlikte değerlendirir. Tek başına kalan orta düzey bir sinyal için ek inceleme önerebilir.")
+        st.write("Karar fotoğrafın tamamı için geçerlidir. Bölge adayları olası yerel düzenlemeleri, teknik izler sıkıştırma ve gürültü farklarını gösterir. İşaretler tek başına manipülasyon kanıtı sayılmaz.")
 
     _render_feedback_row(file_hash, report, title)
     _render_disclaimer()
@@ -1062,3 +742,9 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
