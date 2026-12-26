@@ -669,7 +669,17 @@ def main() -> None:
         height,width=result["visuals"]["original"].shape[:2]
         if title == policy.ALARM and not result["local"].get("layers") and not has_rings and not mask.any():
             st.caption("Model fotoğraf genelinde bir iz bildirdi. Düzenlemenin yeri belirlenemedi.")
-        site_ui.file_info(width,height,len(raw_bytes))
+        site_ui.file_info(width,height,len(raw_bytes),converted_from=st.session_state.get("converted_from"))
+        import forensic_lab
+        if st.session_state.get("converted_from"):
+            st.caption(
+                f":material/transform: {st.session_state.converted_from} dosyası analiz için yüksek kaliteli JPEG (Q=95) biçimine çevrildi; "
+                "dosya başlığı ve DQT özgün kayda ait değildir."
+            )
+        else:
+            forensic_lab.render_provenance_badge(raw_bytes)
+        if plus["decision"].get("scaled_for_speed"):
+            st.caption(":material/speed: Yüksek çözünürlüklü fotoğrafta kopyalama taraması hız için 1600 px ölçekle yürütüldü.")
         pdf_slot=st.empty()
         st.download_button("Metin özetini indir", f"ImageTrace\n{width} × {height} piksel\nSHA-256 {file_hash}\n\n{title}\n{note}\n\nSonuç tek başına adli kanıt sayılmaz.".encode("utf-8-sig"), "ImageTrace.txt", "text/plain",on_click="ignore",icon=":material/download:",width="stretch")
 
@@ -683,8 +693,8 @@ def main() -> None:
             st.write("Yerel tarama · " + ("Atlandı" if result["local"].get("skipped") else str(len(result["local"]["layers"]))+" işlem türü işaretlendi"))
             _render_report_card(report)
     with viewer, st.container(key="viewer"):
-        tab_findings, tab_local, tab_heat, tab_original = st.tabs(
-            ["Bulgular", "Isı haritası", "Kopyalama", "Orijinal"], default="Isı haritası" if title=="Şüpheli" and result["local"].get("display_layers",result["local"].get("layers")) and not has_rings and not mask.any() else "Bulgular"
+        tab_findings, tab_local, tab_heat, tab_original, tab_provenance, tab_robust = st.tabs(
+            ["Bulgular", "Isı haritası", "Kopyalama", "Orijinal", "Sinyal ve köken", "Dayanıklılık testi"], default="Isı haritası" if title=="Şüpheli" and result["local"].get("display_layers",result["local"].get("layers")) and not has_rings and not mask.any() else "Bulgular"
         )
         with tab_findings:
             html_str, _ = render_interactive_magnifier(
@@ -706,7 +716,7 @@ def main() -> None:
             report_view = arayuz.show(result)
         from pdf_report import make_pdf
         from functools import partial
-        pdf_slot.download_button("PDF raporunu indir", partial(make_pdf,result,report_view,file_hash),
+        pdf_slot.download_button("PDF raporunu indir", partial(make_pdf,result,report_view,file_hash,raw_bytes=raw_bytes),
             "ImageTrace-"+file_hash[:10]+".pdf", "application/pdf", on_click="ignore",
             icon=":material/picture_as_pdf:",width="stretch",type="primary",
             help="Orijinal fotoğraf ve seçilen harita tam kadraj olarak rapora eklenir.")
@@ -731,6 +741,14 @@ def main() -> None:
 
         with tab_original:
             st.image(result["visuals"]["original"], width="stretch")
+
+        with tab_provenance:
+            forensic_lab.render_provenance_tab(raw_bytes, result, file_hash)
+
+        with tab_robust:
+            forensic_lab.render_robustness_tab(
+                raw_bytes, result, file_hash, bundle, ai_bundle, region_bundle
+            )
 
     with st.expander("Karar nasıl veriliyor?"):
         st.write("Model, yapay zekâ üretimi, kopyalama ve bölgesel düzenleme izlerini birlikte değerlendirir. Tek başına kalan orta düzey bir sinyal için ek inceleme önerebilir.")

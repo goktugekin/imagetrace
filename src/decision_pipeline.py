@@ -82,10 +82,21 @@ def resolve(report, rgb, label, score, threshold, jpeg, ai, region, *, local_rea
                           region_threshold=reg_thr)
     if base[0] == INCOMPLETE:
         raise Unavailable(base[1])
-    # A moderate synthetic score alone should not disable local analysis.
+    # A moderate synthetic score (<0.85) should not lock the verdict to full AI generation
+    # or disable local analysis when concrete copy-move or portrait region evidence fired.
     strong_region = bool(human and names and reg >= reg_thr)
-    if base[0] == AI and ai["p_ai"] < .85 and not jpeg["alert"] and not label and not strong_region:
-        base = (REVIEW, "Yapay zekâ modeli bir sinyal verdi. Diğer taramalarda destekleyici bir bulgu çıkmadığı için inceleme önerilir.")
+    if base[0] == AI and ai["p_ai"] < .85:
+        if jpeg["alert"] or strong_region:
+            base = (
+                ALARM,
+                "Kopyalama veya bölgesel düzenleme izleri saptandı; yapay zekâ ön kontrolü de orta düzey sinyal verdi. "
+                "Haritaları orijinal fotoğrafla karşılaştırmanız önerilir.",
+            )
+        elif not label:
+            base = (
+                REVIEW,
+                "Yapay zekâ modeli bir sinyal verdi. Diğer taramalarda destekleyici bir bulgu çıkmadığı için inceleme önerilir.",
+            )
     if base[0] == AI:
         local = {"layers": {}, "skipped": True, "error": "Yapay zekâ üretimi kararı nedeniyle ek yerel tarama yapılmadı."}
         final = base

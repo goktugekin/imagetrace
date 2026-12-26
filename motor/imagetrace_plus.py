@@ -53,11 +53,33 @@ def render(original, heat, alpha=0.65):
     return view
 
 
+MAX_ANALYSIS_SIDE = 1600
+
+
 def analyze_bytes(data: bytes) -> dict:
-    """Yüklenen dosyanın özgün baytlarını yeniden sıkıştırmadan analiz eder."""
+    """Yüklenen dosyanın özgün baytlarını yeniden sıkıştırmadan analiz eder.
+
+    Çok yüksek çözünürlüklü (>1600 px) fotoğraflarda CPU zaman aşımını önlemek
+    için kopyalama taraması 1600 px kopya üzerinde çalıştırılıp maske özgün
+    boyuta geri ölçeklenir.
+    """
     bgr = _decode(data, cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    decision, heat, _ = evaluate(data)
+    h, w = rgb.shape[:2]
+    eval_data = data
+    scaled = False
+    if max(h, w) > MAX_ANALYSIS_SIDE:
+        scale = MAX_ANALYSIS_SIDE / float(max(h, w))
+        nw, nh = max(64, int(round(w * scale))), max(64, int(round(h * scale)))
+        small_bgr = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", small_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if ok:
+            eval_data = buf.tobytes()
+            scaled = True
+    decision, heat, _ = evaluate(eval_data)
+    if scaled and heat.shape != (h, w):
+        heat = cv2.resize(heat, (w, h), interpolation=cv2.INTER_LINEAR)
+        decision["scaled_for_speed"] = True
     return {
         "decision": decision,
         "heat": heat,

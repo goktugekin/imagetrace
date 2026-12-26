@@ -42,13 +42,13 @@ def _picture(c, rgb, x, top, width, height):
                 preserveAspectRatio=True,anchor="c")
 
 
-def make_pdf(result, view, digest):
+def make_pdf(result, view, digest, raw_bytes=None):
     with LOCK:
         _fonts()
-        return _render(result,view,digest)
+        return _render(result,view,digest,raw_bytes=raw_bytes)
 
 
-def _render(r,view,digest):
+def _render(r,view,digest,raw_bytes=None):
     name,image,legend = view
     original=r["visuals"]["original"]
     height,width=original.shape[:2]
@@ -104,11 +104,22 @@ def _render(r,view,digest):
         ("Yerel tarama","Atlandı" if local.get("skipped") else (f"{len(local['layers'])} işlem türünde aday" if local["layers"] else "Bölge adayı yok")),
         ("Yüz ve vücut",score(r["region_result"]["edit_prob"]) if r["user_report"].scene_type in ("portrait","full_body") else "Karara katılmadı"),
     ]
+    if raw_bytes:
+        try:
+            import forensic_lab
+            prov = forensic_lab.inspect_provenance(raw_bytes)
+            q_part = f"Q≈{prov['est_quality']}" if prov["est_quality"] else "Q belirsiz"
+            exif_part = f"EXIF ({prov['exif_count']})" if prov["has_exif"] else "EXIF yok"
+            c2pa_part = " · C2PA var" if prov["c2pa_detected"] else ""
+            rows.append(("Dosya kökeni", f"{q_part}   /   {exif_part}{c2pa_part}"))
+        except Exception:
+            pass
+    step_y = 21 if len(rows) > 5 else 24
     for j,(label,value) in enumerate(rows):
-        y=572+24*j
+        y=570+step_y*j
         text(M,y,label,10,color=MUTED)
         text(W-M,y,value,10,True,right=True)
-        rule(y+8)
+        rule(y+7)
     paragraph(699,"Skorlar ilgili modelin çıktısıdır. Genel kararın doğruluk yüzdesini göstermez.")
     text(M,738,"Dosya parmak izi  /  SHA-256",9,True)
     text(M,756,digest,8,False,MUTED)

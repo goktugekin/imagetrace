@@ -73,12 +73,21 @@ class DecisionTests(unittest.TestCase):
         self.assertFalse(self.decide(dp.REVIEW, report=report).regions)
 
     def test_ai_priority(self):
-        self.args["ai"]["p_ai"] = .66
+        self.args["ai"]["p_ai"] = .86
         with patch.object(dp.analiz,"analyze") as local:
             result = dp.resolve(**(self.args | dict(jpeg={"alert":True})))
             local.assert_not_called()
         self.assertEqual(result[1][0], dp.AI)
         self.assertFalse(result[3].regions)
+
+    def test_moderate_ai_with_copy_alert_is_alarm_not_ai(self):
+        self.args["ai"]["p_ai"] = .78
+        report = self.decide(dp.ALARM, jpeg={"alert": True})
+        self.assertEqual(report.diagnosis_kind, "suspicious")
+
+    def test_moderate_ai_with_classic_only_stays_ai(self):
+        self.args["ai"]["p_ai"] = .78
+        self.decide(dp.AI, label=1, score=.82)
 
     def test_conflicting_copy_boundary(self):
         for support in (.48,.5,.52):

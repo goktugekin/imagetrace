@@ -24,8 +24,11 @@ def header():
     css=(ROOT/"site.css").read_text(encoding="utf-8-sig")
     st.html("<style>"+font_css((ROOT/"web/dist/style.css").stat().st_mtime_ns)+css+"</style>")
     with st.container(key="mast"):
-        left,help_slot,right=st.columns([6,2,2],vertical_alignment="center")
+        left,metrics_slot,help_slot,right=st.columns([5.1,1.75,1.55,1.6],vertical_alignment="center")
         left.markdown("""<div class="brand"><svg aria-hidden="true" width="29" height="29" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round"><path d="M3 7V5a2 2 0 012-2h2m10 0h2a2 2 0 012 2v2M3 17v2a2 2 0 002 2h2m10 0h2a2 2 0 002-2v-2M3 12h18"/></svg>IMAGETRACE</div>""",unsafe_allow_html=True)
+        if metrics_slot.button("Model metrikleri",key="metrics_btn",icon=":material/analytics:",width="stretch"):
+            import forensic_lab
+            forensic_lab.model_metrics_dialog()
         if help_slot.button("Nasıl çalışır?",key="help_btn",width="stretch"):
             help_dialog()
         right.button("Yeni analiz",icon=":material/add:",type="primary",on_click=reset,width="stretch")
@@ -34,6 +37,7 @@ def select(source):
     st.session_state.source=source
     st.session_state.pop("analysis",None)
     st.session_state.pop("clean_demo",None)
+    st.session_state.pop("converted_from",None)
 
 def source_picker():
     source=st.session_state.source
@@ -55,8 +59,9 @@ def source_picker():
         return st.session_state.photo_bytes, set_title
     return (ROOT/"demo_samples"/(source+".jpg")).read_bytes(), set_title
 
-def file_info(width,height,size):
-    markup(f"""<dl class="file-info"><div><dt>Dosya türü</dt><dd>JPEG</dd></div><div><dt>Çözünürlük</dt><dd>{width} × {height} px</dd></div><div><dt>Dosya boyutu</dt><dd>{size/1024:.1f} KB</dd></div></dl>""".replace(".",","))
+def file_info(width,height,size,converted_from=None):
+    kind = f"{html.escape(str(converted_from))} → JPEG" if converted_from else "JPEG"
+    markup(f"""<dl class="file-info"><div><dt>Dosya türü</dt><dd>{kind}</dd></div><div><dt>Çözünürlük</dt><dd>{width} × {height} px</dd></div><div><dt>Dosya boyutu</dt><dd>{size/1024:.1f} KB</dd></div></dl>""".replace(".",","))
 
 def magnifier(content):
     theme="""<style>
