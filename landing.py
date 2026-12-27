@@ -105,6 +105,8 @@ def display():
     [data-testid=stMainBlockContainer] [data-testid=stVerticalBlock]{gap:0}
     </style>""")
     result=hero(data={'samples':samples},key="intro",on_action_change=lambda:None)
+    import xai_assistant
+    xai_assistant.render_floating_assistant(context=None)
     action=result.action
     if not action:return
     if action in [item[0] for item in samples]:

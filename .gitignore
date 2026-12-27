@@ -27,3 +27,8 @@ reports/user_feedback.jsonl
 
 # Personal study notes
 docs/
+
+# Local secrets (never commit API keys)
+.env
+.env.local
+.env.*.local

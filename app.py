@@ -756,6 +756,16 @@ def main() -> None:
 
     _render_feedback_row(file_hash, report, title)
     _render_disclaimer()
+    import xai_assistant
+    _src_name = st.session_state.get("photo_name") if st.session_state.get("source") == "upload" else st.session_state.get("source")
+    xai_assistant.render_floating_assistant(
+        xai_assistant.build_result_context(
+            result,
+            file_hash,
+            filename=str(_src_name) if _src_name else None,
+            converted_from=st.session_state.get("converted_from"),
+        )
+    )
 
 
 if __name__ == "__main__":
